@@ -23,6 +23,11 @@ pub struct Stage {
     cmd: Commander,
 }
 
+/// `ww_dfu::StageBulk` client.
+pub struct StageBulk {
+    cmd: Commander,
+}
+
 // the generated methods carry the trait's docs only in the trait
 #[allow(missing_docs)]
 mod update_node_client {
@@ -71,7 +76,19 @@ mod stage_client {
     );
 }
 
-/// The four `ww_dfu` traits a chunky node serves, on one connection.
+// the generated methods carry the trait's docs only in the trait
+#[allow(missing_docs)]
+mod stage_bulk_client {
+    use super::*;
+    wire_weaver::ww_codegen!(
+        ww_dfu :: StageBulk for StageBulk,
+        client = "trait_client",
+        no_alloc = false,
+        use_async = true,
+    );
+}
+
+/// The `ww_dfu` traits a chunky node serves, on one connection.
 pub struct Dfu {
     /// `UpdateNode`.
     pub node: UpdateNode,
@@ -81,6 +98,8 @@ pub struct Dfu {
     pub inventory: Inventory,
     /// `Stage`.
     pub stage: Stage,
+    /// `StageBulk`, used when the node offers it (`Offers::stage_bulk`).
+    pub bulk: StageBulk,
 }
 
 impl Dfu {
@@ -99,6 +118,9 @@ impl Dfu {
             },
             stage: Stage {
                 cmd: attach(ww_dfu::STAGE_FULL_GID, "Stage"),
+            },
+            bulk: StageBulk {
+                cmd: attach(ww_dfu::STAGE_BULK_FULL_GID, "StageBulk"),
             },
         }
     }

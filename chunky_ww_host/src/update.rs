@@ -12,8 +12,8 @@ use chunky::manifest::{ChunkState as ManifestChunk, manifest_header, slot_digest
 use chunky::plan::PLAN_HEADER_LEN;
 use chunky_server::image::read_descriptor_unverified;
 use chunky_server::{
-    ImageBuildError, ImageMeta, Manifest, MemStore, PlanStats, PlanningError, Policy, Release, Signer, build_image,
-    plan,
+    ImageBuildError, ImageMeta, Manifest, MemStore, Plan, PlanStats, PlanningError, Policy, Release, Signer,
+    build_image, plan,
 };
 use wire_weaver::prelude::MaxLen;
 use wire_weaver_client::ww_error::CommonErrorOwned;
@@ -25,6 +25,7 @@ use ww_dfu::{
 
 use ww_si::{Fixed, Index};
 
+use crate::bulk::push_bulk;
 use crate::client::Dfu;
 use crate::push::{self, Counts, Stopped, calls};
 use crate::timing::Timeouts;
@@ -170,7 +171,26 @@ pub struct Options {
     pub max_replans: Option<u32>,
     /// Lost replies in a row before it gives up (default 8).
     pub max_lost: Option<u32>,
+    /// How the plan travels.
+    pub delivery: Delivery,
 }
+
+/// How the plan travels to the node.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Delivery {
+    /// The plan in one stream when the node offers `StageBulk` and the link's round trip is [`BULK_RTT`] or more,
+    /// else steps.
+    #[default]
+    Auto,
+    /// One call per step (`Stage`), up to `in_flight` outstanding.
+    Steps,
+    /// The plan in one stream (`StageBulk`); steps when the node does not offer it.
+    Bulk,
+}
+
+/// A link whose round trip takes this long gets the plan in one stream ([`Delivery::Auto`]): a step per round
+/// trip, even `in_flight` of them, would leave it idle most of the time (LoRa, LTE-M, CAN through a gateway).
+pub const BULK_RTT: Duration = Duration::from_millis(20);
 
 /// The layout of a node with this geometry id, from the chip presets.
 pub fn preset_geometry(id: u32) -> Option<&'static FlashGeometry> {
@@ -302,6 +322,38 @@ pub trait Reconnect {
 /// The first call's timeout before the layout is known: an STM32H7 sector erase and the link.
 const BOOT_CALL_UNKNOWN: Duration = Duration::from_secs(6);
 
+/// A read that changes nothing on the node (`node`, `limits`, `chunks`) is asked again this often when its reply is
+/// lost, on a link that loses some.
+const READ_ATTEMPTS: u32 = 4;
+
+/// An error that may be a lost request or reply.
+trait Lost {
+    fn lost(&self) -> bool;
+}
+
+impl Lost for ClientError {
+    fn lost(&self) -> bool {
+        matches!(self, ClientError::Timeout)
+    }
+}
+
+impl<E> Lost for CallError<E> {
+    fn lost(&self) -> bool {
+        matches!(self, CallError::Client(ClientError::Timeout))
+    }
+}
+
+/// `call` again while its reply is lost, [`READ_ATTEMPTS`] times at most: for calls that change nothing.
+async fn read<T, E: Lost, F: Future<Output = Result<T, E>>>(mut call: impl FnMut() -> F) -> Result<T, E> {
+    let mut attempt = 1;
+    loop {
+        match call().await {
+            Err(e) if e.lost() && attempt < READ_ATTEMPTS => attempt += 1,
+            done => return done,
+        }
+    }
+}
+
 /// A node's `ww_dfu` traits with what the host learnt of it.
 pub struct Node {
     /// The trait clients.
@@ -324,11 +376,7 @@ impl Node {
         let dfu = Dfu::new(device);
         // the first request after a reboot may meet the trial's confirm erasing STATE
         let first = timeouts.map_or(BOOT_CALL_UNKNOWN, |t| t.boot_call());
-        let info = dfu
-            .node
-            .node()
-            .with_timeout(first)
-            .call()
+        let info = read(|| dfu.node.node().with_timeout(first).call())
             .await
             .map_err(UpdateError::Link)?;
         let geometry = match geometry {
@@ -353,31 +401,28 @@ impl Node {
 
     /// `UpdateNode::node` again.
     pub async fn refresh(&mut self) -> Result<&NodeInfoOwned, UpdateError> {
-        self.info = self
-            .dfu
-            .node
-            .node()
-            .with_timeout(self.timeouts.boot_call())
-            .call()
+        let timeout = self.timeouts.boot_call();
+        self.info = read(|| self.dfu.node.node().with_timeout(timeout).call())
             .await
             .map_err(UpdateError::Link)?;
         Ok(&self.info)
     }
 
-    /// `BootControl::boot_state`.
+    /// `BootControl::boot_state`. A lost reply is asked again; a device that reset fails with
+    /// `Link(Disconnected)`.
     pub async fn boot_state(&mut self) -> Result<BootState, UpdateError> {
-        let call = self
-            .dfu
-            .boot
-            .boot_state()
-            .with_timeout(self.timeouts.boot_call())
-            .call();
-        // On a link that went down (the device reset) a call waits for a reconnect instead of timing out
-        // (wire_weaver CLT-36): the host's own deadline, for the poll that notices the reset.
-        match tokio::time::timeout(2 * self.timeouts.boot_call(), call).await {
-            Ok(state) => state.map_err(UpdateError::Link),
-            Err(_) => Err(UpdateError::Link(ClientError::Timeout)),
-        }
+        let timeout = self.timeouts.boot_call();
+        let boot = &self.dfu.boot;
+        read(|| async move {
+            // On a link that went down (the device reset) a call waits for a reconnect instead of timing out
+            // (wire_weaver CLT-36): the host's own deadline, for the poll that notices the reset.
+            match tokio::time::timeout(2 * timeout, boot.boot_state().with_timeout(timeout).call()).await {
+                Ok(state) => state,
+                Err(_) => Err(ClientError::Disconnected),
+            }
+        })
+        .await
+        .map_err(UpdateError::Link)
     }
 
     /// `BootControl::confirm`: keep the running image.
@@ -429,14 +474,16 @@ impl Node {
         while states.len() < chunks {
             let first = states.len() as u16;
             let count = (chunks - states.len()).min(MAX_CHUNKS_PAGE) as u16;
-            let page = self
-                .dfu
-                .inventory
-                .chunks(slot, Index::new(first), Fixed::new(count))
-                .with_timeout(self.timeouts.call)
-                .call()
-                .await
-                .map_err(UpdateError::call("Inventory::chunks"))?;
+            let timeout = self.timeouts.call;
+            let page = read(|| {
+                self.dfu
+                    .inventory
+                    .chunks(slot, Index::new(first), Fixed::new(count))
+                    .with_timeout(timeout)
+                    .call()
+            })
+            .await
+            .map_err(UpdateError::call("Inventory::chunks"))?;
             if page.is_empty() {
                 return Err(UpdateError::Refused {
                     call: "Inventory::chunks",
@@ -492,11 +539,8 @@ impl Node {
     }
 
     async fn limits(&mut self) -> Result<StageLimits, UpdateError> {
-        self.dfu
-            .stage
-            .limits()
-            .with_timeout(self.timeouts.call)
-            .call()
+        let timeout = self.timeouts.call;
+        read(|| self.dfu.stage.limits().with_timeout(timeout).call())
             .await
             .map_err(UpdateError::Link)
     }
@@ -517,7 +561,15 @@ impl Node {
         check_image(image, &self.info, &self.geometry)?;
         let mut store = MemStore::default();
         let release = Release::add(image, &self.geometry, &mut store)?;
+        let asked = tokio::time::Instant::now();
         let limits = self.limits().await?;
+        let rtt = asked.elapsed();
+        let bulk = self.info.offers.stage_bulk
+            && match options.delivery {
+                Delivery::Auto => rtt >= BULK_RTT,
+                Delivery::Steps => false,
+                Delivery::Bulk => true,
+            };
         let in_flight = options
             .in_flight
             .map_or(limits.in_flight.get(), |n| n.min(limits.in_flight.get()))
@@ -537,54 +589,24 @@ impl Node {
                 attempt: plans,
             });
             let encoded = plan.encode();
-            let header = MaxLen::new(encoded[..PLAN_HEADER_LEN].to_vec()).expect("a plan header fits MAX_HEADER_LEN");
-            let session = loop {
-                match self
-                    .dfu
-                    .stage
-                    .begin(Target::Live, header.clone())
-                    .with_timeout(self.timeouts.call)
-                    .call()
-                    .await
-                {
-                    Ok(session) => break session,
-                    // a session of another plan is open (a host that stopped half way): this one replaces it
-                    Err(CallError::Device(Error::Busy)) => self.abort().await?,
-                    Err(e) => return Err(UpdateError::call("Stage::begin")(e)),
-                }
+            let pushed = if bulk {
+                let (header, body) = encoded.split_at(PLAN_HEADER_LEN.min(encoded.len()));
+                push_bulk(
+                    &self.dfu.bulk,
+                    &self.dfu.stage,
+                    header,
+                    body,
+                    max_piece,
+                    &self.timeouts,
+                    max_lost,
+                    &mut counts,
+                    progress,
+                )
+                .await
+            } else {
+                self.push_steps(&plan, &encoded, max_piece, in_flight, max_lost, &mut counts, progress)
+                    .await?
             };
-            let calls = calls(&plan, max_piece);
-            let start = calls
-                .iter()
-                .position(|c| c.index() >= session.resume_step.get())
-                .unwrap_or(calls.len());
-            if session.resumed {
-                progress(Event::Resumed {
-                    from: session.resume_step.get(),
-                });
-            }
-            let total: u64 = calls.iter().map(|c| c.weight()).sum();
-            let mut done: u64 = calls[..start].iter().map(|c| c.weight()).sum();
-            let mut highest = start;
-            progress(Event::Sent { done, total });
-            let pushed = push::push(
-                &mut self.dfu.stage,
-                &calls,
-                start,
-                in_flight as usize,
-                &self.timeouts,
-                max_lost,
-                &mut counts,
-                &mut |i| {
-                    // a resend of a call already counted moves nothing
-                    if i >= highest {
-                        done += calls[highest..=i].iter().map(|c| c.weight()).sum::<u64>();
-                        highest = i + 1;
-                        progress(Event::Sent { done, total });
-                    }
-                },
-            )
-            .await;
             match pushed {
                 Ok(()) => {}
                 Err(Stopped::Replan(error)) => {
@@ -628,6 +650,69 @@ impl Node {
                 counts,
             });
         }
+    }
+
+    /// Sends `plan` one step per call: `Stage::begin` with its header (resuming the node's session of it), then
+    /// the calls from the step the node is at.
+    #[allow(clippy::too_many_arguments)]
+    async fn push_steps(
+        &mut self,
+        plan: &Plan,
+        encoded: &[u8],
+        max_piece: usize,
+        in_flight: u8,
+        max_lost: u32,
+        counts: &mut Counts,
+        progress: &mut dyn FnMut(Event<'_>),
+    ) -> Result<Result<(), Stopped>, UpdateError> {
+        let header = MaxLen::new(encoded[..PLAN_HEADER_LEN].to_vec()).expect("a plan header fits MAX_HEADER_LEN");
+        let session = loop {
+            match self
+                .dfu
+                .stage
+                .begin(Target::Live, header.clone())
+                .with_timeout(self.timeouts.call)
+                .call()
+                .await
+            {
+                Ok(session) => break session,
+                // a session of another plan is open (a host that stopped half way): this one replaces it
+                Err(CallError::Device(Error::Busy)) => self.abort().await?,
+                Err(e) => return Err(UpdateError::call("Stage::begin")(e)),
+            }
+        };
+        let calls = calls(plan, max_piece);
+        let start = calls
+            .iter()
+            .position(|c| c.index() >= session.resume_step.get())
+            .unwrap_or(calls.len());
+        if session.resumed {
+            progress(Event::Resumed {
+                from: session.resume_step.get(),
+            });
+        }
+        let total: u64 = calls.iter().map(|c| c.weight()).sum();
+        let mut done: u64 = calls[..start].iter().map(|c| c.weight()).sum();
+        let mut highest = start;
+        progress(Event::Sent { done, total });
+        Ok(push::push(
+            &mut self.dfu.stage,
+            &calls,
+            start,
+            in_flight as usize,
+            &self.timeouts,
+            max_lost,
+            counts,
+            &mut |i| {
+                // a resend of a call already counted moves nothing
+                if i >= highest {
+                    done += calls[highest..=i].iter().map(|c| c.weight()).sum::<u64>();
+                    highest = i + 1;
+                    progress(Event::Sent { done, total });
+                }
+            },
+        )
+        .await)
     }
 
     async fn abort(&mut self) -> Result<(), UpdateError> {

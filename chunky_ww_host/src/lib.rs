@@ -1,9 +1,10 @@
-//! chunky on WireWeaver, host side: updates a device that serves `ww_dfu` with `chunky_ww` (scenario `2C-APP-STEP`,
-//! A/B applied live, one step per call).
+//! chunky on WireWeaver, host side: updates a device that serves `ww_dfu` with `chunky_ww` (A/B applied live:
+//! scenario `2C-APP-STEP`, one step per call, or `2C-APP-BULK`, the plan in one stream, [`bulk`]).
 //!
 //! [`flash`] does a whole update: [`Node::open`] reads `UpdateNode::node` and finds the layout, [`Node::stage`]
 //! reads the manifest over `Inventory::chunks`, plans with `chunky_server`, sends the steps with up to
-//! `StageLimits::in_flight` outstanding and has the node verify and stage the image; [`reboot_into_trial`] reboots
+//! `StageLimits::in_flight` outstanding, or the body as one stream when [`Delivery`] says so (by default: the node
+//! offers `StageBulk` and a round trip takes [`BULK_RTT`] or more), and has the node verify and stage the image; [`reboot_into_trial`] reboots
 //! into the trial and reconnects ([`Reconnect`]: by serial number on USB); [`wait_confirmed`] waits for the
 //! device's own confirm, or its revert. Each step is public for tools that want them one at a time; [`Event`]s
 //! feed a progress bar.
@@ -22,6 +23,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod bulk;
 pub mod client;
 pub mod push;
 pub mod timing;
@@ -30,7 +32,7 @@ pub mod update;
 pub use client::Dfu;
 pub use timing::{Timeouts, max_erase_time};
 pub use update::{
-    Event, Node, Options, Reconnect, Report, SealFor, UpdateError, check_image, flash, preset_geometry,
-    reboot_into_trial, scheme, seal_for_node, wait_confirmed,
+    BULK_RTT, Delivery, Event, Node, Options, Reconnect, Report, SealFor, UpdateError, check_image, flash,
+    preset_geometry, reboot_into_trial, scheme, seal_for_node, wait_confirmed,
 };
 pub use {chunky, chunky_server, ww_dfu};

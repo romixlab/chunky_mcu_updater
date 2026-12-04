@@ -4,8 +4,11 @@
 //! and starts a new node, as the firmware does; the path stands in for the USB serial number.
 //!
 //! [`Faults`] make the device misbehave the ways a host must survive: a reply lost, DFU changed under the plan, a
-//! trial image that never confirms.
+//! trial image that never confirms. [`Lossy`] puts it behind a slow UDP link (`in_process::udp_device`) that loses
+//! datagrams both ways, swaps neighbours and can be cut for a while.
 
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,11 +25,12 @@ use wire_weaver_client::in_process::{self, TokioClock};
 use ww_client_server::StreamSideband;
 use ww_device::{DisconnectReason, LinkConfig};
 use ww_dfu::{
-    BootState, BootTarget, ChunkState, Error, MAX_CHUNKS_PAGE, NodeInfo, Progress, Session, Slot, SlotLayout,
-    StageLimits, Target,
+    AckEvery, BootState, BootTarget, ChunkState, Error, MAX_CHUNKS_PAGE, NodeInfo, PlanSegment, Progress, Session,
+    Slot, SlotLayout, StageLimits, Target,
 };
 use ww_si::units::{Block, Byte, Chunk, Step};
-use ww_si::{Count, Index};
+use ww_si::{Bytes, Count, Index};
+use ww_stream::sink::SinkCredit;
 
 const MAX_MESSAGE: usize = 2048;
 /// USB high speed bulk endpoints.
@@ -55,6 +59,11 @@ pub struct Faults {
     pub dirty_dfu_chunk: Option<u16>,
     /// What a trial image does.
     pub self_test: SelfTest,
+    /// A lossy UDP link instead of USB.
+    pub lossy: Option<Lossy>,
+    /// Power is cut at this flash operation, counted from the device's start: the app dies without a reply and
+    /// the device starts again.
+    pub cut_at_op: Option<u64>,
 }
 
 impl Default for Faults {
@@ -63,8 +72,24 @@ impl Default for Faults {
             lose_reply_of_step: None,
             dirty_dfu_chunk: None,
             self_test: SelfTest::Passes(Duration::from_millis(100)),
+            lossy: None,
+            cut_at_op: None,
         }
     }
+}
+
+/// A slow UDP link that loses and reorders datagrams, from a seed: the same seed loses the same datagrams of the
+/// same exchange.
+#[derive(Clone, Copy, Debug)]
+pub struct Lossy {
+    /// Seeds the losses.
+    pub seed: u64,
+    /// Datagrams lost, per mille, each way.
+    pub lose: u32,
+    /// Datagrams held back behind the next one, per mille, each way.
+    pub swap: u32,
+    /// Every datagram from the device waits this long (a slow link).
+    pub delay: Duration,
 }
 
 /// A boot of the device, as the test sees it.
@@ -83,6 +108,26 @@ pub struct SimB135 {
     pub path: String,
     boots: mpsc::UnboundedReceiver<Boot>,
     _stop: mpsc::UnboundedSender<()>,
+    link: Arc<LinkState>,
+}
+
+/// What the test sees of the device's link and app, shared with the device thread.
+#[derive(Debug, Default)]
+pub struct LinkState {
+    /// The lossy link passes nothing while set.
+    pub cut: AtomicBool,
+    /// Datagrams the lossy link lost or swapped.
+    pub lost: AtomicU32,
+    /// `StageBulk::plan` segments the app took.
+    pub segments: AtomicU32,
+    /// `Stage` step calls the app took.
+    pub steps: AtomicU32,
+    /// Flash operations at the first plan segment, from the device's start.
+    pub first_segment_op: AtomicU64,
+    /// Flash operations after the last finish.
+    pub finish_op: AtomicU64,
+    /// Power cuts that hit.
+    pub cuts: AtomicU32,
 }
 
 impl SimB135 {
@@ -93,18 +138,28 @@ impl SimB135 {
         let (boots_tx, boots) = mpsc::unbounded_channel();
         let (stop_tx, stop_rx) = mpsc::unbounded_channel();
         let t_path = path.clone();
+        let link = Arc::new(LinkState::default());
+        let t_link = link.clone();
         std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(device_thread(t_path, image, trust, limits, faults, boots_tx, stop_rx))
+                .block_on(device_thread(
+                    t_path, image, trust, limits, faults, t_link, boots_tx, stop_rx,
+                ))
         });
         SimB135 {
             path,
             boots,
             _stop: stop_tx,
+            link,
         }
+    }
+
+    /// The link and what the app took.
+    pub fn link(&self) -> Arc<LinkState> {
+        self.link.clone()
     }
 
     /// Waits for the next boot.
@@ -163,19 +218,30 @@ impl Reconnect for Follow<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // the device's whole start: what a test sets up and the channels out
 async fn device_thread(
     path: String,
     image: Vec<u8>,
     trust: Trust,
     limits: Limits,
     faults: Arc<Mutex<Faults>>,
+    link: Arc<LinkState>,
     boots: mpsc::UnboundedSender<Boot>,
     mut stop: mpsc::UnboundedReceiver<()>,
 ) {
     // a firmware's statics: the node borrows the flash for as long as the device runs
     let device: &'static Device<H7, Swap> = Box::leak(Box::new(Device::new(STM32H725IG, trust, PRODUCT)));
     device.install(&image);
+    if let Some(op) = faults.lock().unwrap().cut_at_op {
+        let mut flash = device.flash.borrow_mut();
+        let now = flash.ops();
+        flash.cut_after(op.saturating_sub(now), op);
+    }
     loop {
+        if device.flash.borrow().is_dead() {
+            link.cuts.fetch_add(1, Ordering::Relaxed);
+            device.flash.borrow_mut().power_on();
+        }
         tokio::time::sleep(REENUMERATE).await;
         let (running, state) = device
             .boot_running()
@@ -196,8 +262,10 @@ async fn device_thread(
             reboot: None,
             lose_reply: false,
             begun: false,
+            plan_credit: plan_credit(),
+            link: link.clone(),
         };
-        if run_app(app, &path, &faults, &mut stop).await.is_none() {
+        if run_app(app, &path, &faults, &link, &mut stop).await.is_none() {
             return;
         }
     }
@@ -213,15 +281,36 @@ pub struct App {
     /// The reply of the call being handled is lost.
     lose_reply: bool,
     begun: bool,
+    /// Receive buffer of the `plan` sink.
+    plan_credit: SinkCredit,
+    link: Arc<LinkState>,
+}
+
+/// Receive buffer of the `plan` sink: room for two of the largest segments.
+fn plan_credit() -> SinkCredit {
+    let max = api_impl::stream_data_ser().bulk().plan_max_item_bytes();
+    SinkCredit::sized_for(2 * max.unwrap(), max)
 }
 
 impl App {
     fn step(&mut self, index: u32) {
+        self.link.steps.fetch_add(1, Ordering::Relaxed);
         let mut faults = self.faults.lock().unwrap();
         if faults.lose_reply_of_step == Some(index) {
             faults.lose_reply_of_step = None;
             self.lose_reply = true;
         }
+    }
+
+    /// [`Faults::dirty_dfu_chunk`] at the first begin.
+    fn dirty_dfu(&mut self) {
+        let dirty = self.faults.lock().unwrap().dirty_dfu_chunk;
+        if let (Some(chunk), false) = (dirty, self.begun) {
+            let g = STM32H725IG;
+            let at = (g.dfu.offset + chunk as u32 * g.chunk) as usize;
+            self.device.flash.borrow_mut().load(at, &vec![0x5A; g.chunk as usize]);
+        }
+        self.begun = true;
     }
 
     fn node_node(&mut self, _cx: &mut Context<'_, impl BlockingEventOut>) -> RpcResult<NodeInfo<'_>> {
@@ -292,19 +381,20 @@ impl App {
         Ready(self.node.limits())
     }
 
+    /// Sends the node's queued events on `Stage::event`.
+    fn events(&mut self, cx: &mut Context<'_, impl BlockingEventOut>) {
+        while let Some(event) = self.node.next_event() {
+            _ = api_impl::stream_data_ser().stage().event_send_blocking(&event, cx);
+        }
+    }
+
     fn stage_begin(
         &mut self,
         _cx: &mut Context<'_, impl BlockingEventOut>,
         target: Target,
         header: MaxLen<RefVec<'_, u8>, { ww_dfu::MAX_HEADER_LEN }>,
     ) -> RpcResult<Result<Session, wire_weaver::Error<'_, Error>>> {
-        let dirty = self.faults.lock().unwrap().dirty_dfu_chunk;
-        if let (Some(chunk), false) = (dirty, self.begun) {
-            let g = STM32H725IG;
-            let at = (g.dfu.offset + chunk as u32 * g.chunk) as usize;
-            self.device.flash.borrow_mut().load(at, &vec![0x5A; g.chunk as usize]);
-        }
-        self.begun = true;
+        self.dirty_dfu();
         Ready(self.node.begin(target, &bytes(&header)).map_err(Into::into))
     }
 
@@ -362,7 +452,11 @@ impl App {
         &mut self,
         _cx: &mut Context<'_, impl BlockingEventOut>,
     ) -> RpcResult<Result<BootState, wire_weaver::Error<'_, Error>>> {
-        Ready(self.node.finish().map_err(Into::into))
+        let finished = self.node.finish();
+        let ops = self.device.flash.borrow().ops();
+        self.link.finish_op.store(ops, Ordering::Relaxed);
+        self.events(_cx);
+        Ready(finished.map_err(Into::into))
     }
 
     fn stage_abort(&mut self, _cx: &mut Context<'_, impl BlockingEventOut>) -> RpcResult<()> {
@@ -377,6 +471,66 @@ impl App {
     fn close_stage_event(&mut self, _cx: &mut Context<'_, impl BlockingEventOut>) {}
 
     fn sideband_stage_event(
+        &mut self,
+        _cx: &mut Context<'_, impl BlockingEventOut>,
+        _sideband: StreamSideband,
+    ) -> Option<StreamSideband> {
+        None
+    }
+
+    fn bulk_begin_bulk(
+        &mut self,
+        _cx: &mut Context<'_, impl BlockingEventOut>,
+        target: Target,
+        header: MaxLen<RefVec<'_, u8>, { ww_dfu::MAX_HEADER_LEN }>,
+        total_len: Bytes<u32>,
+        ack_every: AckEvery,
+    ) -> RpcResult<Result<Session, wire_weaver::Error<'_, Error>>> {
+        self.dirty_dfu();
+        let every = ack_every.value().map_or(0, |b| b.get());
+        Ready(
+            self.node
+                .begin_bulk(target, &bytes(&header), total_len.get(), every)
+                .map_err(Into::into),
+        )
+    }
+
+    fn credit_bulk_plan(&mut self) -> &mut SinkCredit {
+        &mut self.plan_credit
+    }
+
+    fn sideband_bulk_plan(
+        &mut self,
+        _cx: &mut Context<'_, impl BlockingEventOut>,
+        _sideband: StreamSideband,
+    ) -> Option<StreamSideband> {
+        None
+    }
+
+    fn write_bulk_plan(&mut self, cx: &mut Context<'_, impl BlockingEventOut>, value: PlanSegment<'_>) {
+        if self.link.segments.fetch_add(1, Ordering::Relaxed) == 0 {
+            let ops = self.device.flash.borrow().ops();
+            self.link.first_segment_op.store(ops, Ordering::Relaxed);
+        }
+        let ack = self.node.segment(value.offset.get(), &bytes(&value.data));
+        if self.device.flash.borrow().is_dead() {
+            return;
+        }
+        // the segment is consumed: its bytes are free again
+        self.plan_credit.free(self.plan_credit.last_item_len());
+        if let Some(ack) = ack {
+            _ = api_impl::stream_data_ser().bulk().plan_ack_send_blocking(&ack, cx);
+        }
+        self.events(cx);
+    }
+
+    fn bulk_plan_ack(&mut self, _cx: &mut Context<'_, impl BlockingEventOut>) -> RpcResult<()> {
+        Ready(())
+    }
+
+    fn close_bulk_plan_ack(&mut self, _cx: &mut Context<'_, impl BlockingEventOut>) {}
+
+    fn sideband_bulk_plan_ack(
         &mut self,
         _cx: &mut Context<'_, impl BlockingEventOut>,
         _sideband: StreamSideband,
@@ -413,7 +567,8 @@ impl WireWeaverAsyncApiBackend for Backend {
         let reply = out
             .queued(|queue| self.0.process_request_bytes(data, scratch, queue, ()))
             .await;
-        if std::mem::take(&mut self.0.lose_reply) {
+        // a power cut: nothing more comes from the app
+        if std::mem::take(&mut self.0.lose_reply) || self.0.device.flash.borrow().is_dead() {
             return Ok(&[]);
         }
         reply
@@ -429,15 +584,41 @@ async fn run_app(
     app: App,
     path: &str,
     faults: &Arc<Mutex<Faults>>,
+    link: &Arc<LinkState>,
     stop: &mut mpsc::UnboundedReceiver<()>,
 ) -> Option<()> {
-    let mut tx_buf = vec![0u8; USB_PACKET];
-    let mut rx_buf = vec![0u8; MAX_MESSAGE + USB_PACKET];
+    let lossy = faults.lock().unwrap().lossy;
+    match lossy {
+        None => {
+            let mut tx_buf = vec![0u8; USB_PACKET];
+            let mut rx_buf = vec![0u8; MAX_MESSAGE + USB_PACKET];
+            let (sink, source) = in_process::usb_device(path, USB_PACKET);
+            let tx = ww_device::FramedTx::new(sink, &mut tx_buf);
+            let rx = ww_device::FramedRx::new(source, &mut rx_buf);
+            serve(app, tx, rx, faults, stop).await
+        }
+        Some(lossy) => {
+            use ww_device::udp::{UdpConnection, UdpSink, UdpSource};
+            const DATAGRAM: usize = ww_device::ww_link::UDP_MAX_DATAGRAM_LEN;
+            let mut tx_buf = vec![0u8; DATAGRAM];
+            let mut rx_buf = vec![0u8; MAX_MESSAGE + DATAGRAM];
+            let conn = UdpConnection::new(LossySocket::new(in_process::udp_device(path), lossy, link.clone()));
+            let tx = ww_device::FramedTx::new(UdpSink::new(&conn), &mut tx_buf);
+            let rx = ww_device::FramedRx::new(UdpSource::new(&conn), &mut rx_buf);
+            serve(app, tx, rx, faults, stop).await
+        }
+    }
+}
+
+async fn serve(
+    app: App,
+    tx: impl ww_device::MessageTx,
+    rx: impl ww_device::MessageRx,
+    faults: &Arc<Mutex<Faults>>,
+    stop: &mut mpsc::UnboundedReceiver<()>,
+) -> Option<()> {
     let mut scratch = vec![0u8; MAX_MESSAGE];
     let mut event_scratch = vec![0u8; MAX_MESSAGE];
-    let (sink, source) = in_process::usb_device(path, USB_PACKET);
-    let tx = ww_device::FramedTx::new(sink, &mut tx_buf);
-    let rx = ww_device::FramedRx::new(source, &mut rx_buf);
     let config = LinkConfig::new(
         chunky_ww_test_api::CHUNKY_APP_FULL_GID,
         chunky_ww_test_api::CHUNKY_APP_WIRE_VERSION,
@@ -470,10 +651,114 @@ async fn run_app(
             }
             _ = stop.recv() => return None,
         }
+        if backend.0.device.flash.borrow().is_dead() {
+            // the power is gone: no Disconnect, the host finds out by itself
+            return Some(());
+        }
         if backend.0.reboot.take().is_some() {
             // the reply is out with the Disconnect, then the device resets
             server.disconnect(DisconnectReason::RequestByUser).await;
             return Some(());
         }
+    }
+}
+
+/// [`Lossy`] on a simulated UDP port. Single threaded, as the device is: the cells are never held across an await.
+struct LossySocket {
+    inner: in_process::UdpPort,
+    lossy: Lossy,
+    link: Arc<LinkState>,
+    rng: RefCell<u64>,
+    /// A datagram to the device held back behind the next one.
+    held: RefCell<Option<(Vec<u8>, in_process::UdpAddr)>>,
+    /// The held one, due after the one that overtook it.
+    due: RefCell<Option<(Vec<u8>, in_process::UdpAddr)>>,
+    /// A datagram to the host held back behind the next one.
+    to_host: RefCell<Option<Vec<u8>>>,
+}
+
+impl LossySocket {
+    fn new(inner: in_process::UdpPort, lossy: Lossy, link: Arc<LinkState>) -> Self {
+        Self {
+            inner,
+            lossy,
+            link,
+            rng: RefCell::new(lossy.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1),
+            held: RefCell::new(None),
+            due: RefCell::new(None),
+            to_host: RefCell::new(None),
+        }
+    }
+
+    /// True with `per_mille` chance (xorshift64*).
+    fn chance(&self, per_mille: u32) -> bool {
+        let mut x = self.rng.borrow_mut();
+        *x ^= *x >> 12;
+        *x ^= *x << 25;
+        *x ^= *x >> 27;
+        (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) % 1000 < per_mille as u64
+    }
+
+    /// The datagram goes nowhere: the link is cut, or loses it.
+    fn lost(&self) -> bool {
+        let lost = self.link.cut.load(Ordering::Relaxed) || self.chance(self.lossy.lose);
+        if lost {
+            self.link.lost.fetch_add(1, Ordering::Relaxed);
+        }
+        lost
+    }
+}
+
+impl ww_device::udp::DatagramSocket for LossySocket {
+    type Addr = in_process::UdpAddr;
+    type RecvError = in_process::Disconnected;
+    type SendError = in_process::Disconnected;
+
+    async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, Self::Addr), Self::RecvError> {
+        let mut tmp = vec![0u8; buf.len()];
+        let (datagram, from) = loop {
+            // one that was overtaken, right after the one that overtook it
+            if let Some(due) = self.due.borrow_mut().take() {
+                break due;
+            }
+            let (len, from) = self.inner.recv_from(&mut tmp).await?;
+            if self.lost() {
+                continue;
+            }
+            let datagram = tmp[..len].to_vec();
+            let held = self.held.borrow_mut().take();
+            match held {
+                None if self.chance(self.lossy.swap) => {
+                    self.link.lost.fetch_add(1, Ordering::Relaxed);
+                    *self.held.borrow_mut() = Some((datagram, from));
+                }
+                None => break (datagram, from),
+                Some(held) => {
+                    *self.due.borrow_mut() = Some(held);
+                    break (datagram, from);
+                }
+            }
+        };
+        let len = datagram.len().min(buf.len());
+        buf[..len].copy_from_slice(&datagram[..len]);
+        Ok((len, from))
+    }
+
+    async fn send_to(&self, datagram: &[u8], addr: Self::Addr) -> Result<(), Self::SendError> {
+        tokio::time::sleep(self.lossy.delay).await;
+        if self.lost() {
+            return Ok(());
+        }
+        if self.to_host.borrow().is_none() && self.chance(self.lossy.swap) {
+            self.link.lost.fetch_add(1, Ordering::Relaxed);
+            *self.to_host.borrow_mut() = Some(datagram.to_vec());
+            return Ok(());
+        }
+        self.inner.send_to(datagram, addr).await?;
+        let held = self.to_host.borrow_mut().take();
+        if let Some(held) = held {
+            self.inner.send_to(&held, addr).await?;
+        }
+        Ok(())
     }
 }

@@ -502,6 +502,7 @@ dependencies = [
  "ww_device",
  "ww_dfu",
  "ww_si",
+ "ww_stream",
 ]
 
 [[package]]

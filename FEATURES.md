@@ -237,7 +237,7 @@ Design: [SECURITY.md](SECURITY.md).
   `ww-chunky` binary over it; wire_weaver's `ww dfu status/confirm/revert` (CLT-33). Open: the version
   from the ELF (ww_firmware_info's summary is not in the ELF as data), the known-ACTIVE digest shortcut
   unused by `stage`, measuring on the B135 (erase stall, swap time).
-- 🚧 **NET-3 ww-dfu-bulk** — the plan in one stream, for links where a round trip costs seconds (LoRa, LTE-M,
+- ✅ **NET-3 ww-dfu-bulk** — the plan in one stream, for links where a round trip costs seconds (LoRa, LTE-M,
   CAN): `ww_dfu`'s `StageBulk` (scenario `2C-APP-BULK`) and the `Stage::event` stream. Device: `ChunkyNode`
   serves `begin_bulk` and the `plan` segments on the same session as `Stage`; `chunky::StepStream` frames the
   body into steps for the engine (one step buffered, `buf_len` = a chunk of scratch + 13 + a chunk), refused
@@ -247,8 +247,16 @@ Design: [SECURITY.md](SECURITY.md).
   boundary. `next_event` gives up to `EVENTS_MAX` (4) events: Hashing, Applying, Verifying (progress of a kind
   replaces the last), Finished, Failed. Tested on the STM32H725IG layout: odd segment sizes, resume mid-WRITE,
   each refusal, a lying body length, a lossy link with swapped segments and drops, a power cut at every flash
-  operation, hostile streams and bulk calls (`fuzz.rs`). Open: the host side in `chunky_ww_host`, the
-  `1L-UPD-BULK` transcript.
+  operation, hostile streams and bulk calls (`fuzz.rs`). Host: `Node::stage` sends by `Delivery` (`Auto`: bulk
+  when the node offers it and `limits` took `BULK_RTT`, 20 ms, or more; CLI `--send`); `chunky_ww_host::bulk`
+  streams segments of `max_piece` on the `plan` credit sink (it resends what the link lost), reads `plan_ack`
+  (Gap or a lost session: `begin_bulk` again, resuming at `resume_byte`; NotBlank, SourceMismatch, Ecc: plan
+  again); reads (node, manifest, limits, boot state) are retried on a lost reply. e2e on the simulated B135
+  (`chunky_ww_host/tests/e2e.rs`): bulk over USB, a replan, a slow UDP link losing and swapping datagrams, a link
+  cut for a second, a power cut at every flash operation of the apply with the host starting over. The ww_stdlib
+  transcripts are the spec: `chunky_follows_the_2c_app_bulk_transcript` runs `2C-APP-BULK`'s call sequence (a
+  host restart mid-stream, the sink's session continued, `plan_ack` Complete, events) on chunky's node. Open:
+  on hardware with B135 (vb135 BOOT-2), a link with a seconds-long round trip.
 
 ## PROTO — shared protocol spec
 

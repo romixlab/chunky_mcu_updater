@@ -102,6 +102,8 @@ mod tests {
                 "--unsigned",
                 "--in-flight",
                 "4",
+                "--send",
+                "bulk",
                 "--no-reboot",
             ])
             .expect("ww parses the command line");
@@ -114,6 +116,10 @@ mod tests {
         assert_eq!(flash.get_one::<u32>("fw_version"), Some(&0x01_0203));
         assert!(flash.get_flag("unsigned"));
         assert_eq!(flash.get_one::<u8>("in_flight"), Some(&4));
+        assert_eq!(
+            flash.get_one::<super::commands::Send>("send"),
+            Some(&super::commands::Send::Bulk)
+        );
     }
 
     /// A bad version is refused by the parser, before anything connects.

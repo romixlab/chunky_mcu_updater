@@ -26,3 +26,4 @@ tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 wire_weaver_client = { git = "https://github.com/vhrdtech/wire_weaver", features = ["in_process"] }
 ww_client_server = { git = "https://github.com/vhrdtech/wire_weaver" }
 ww_device = { git = "https://github.com/vhrdtech/wire_weaver" }
+ww_stream = { git = "https://github.com/vhrdtech/wire_weaver" }

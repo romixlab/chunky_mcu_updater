@@ -8,8 +8,8 @@ use chunky_ww_host::chunky::chips::PRESETS;
 use chunky_ww_host::chunky::geometry::FlashGeometry;
 use chunky_ww_host::chunky_server::{self, Signer, keys};
 use chunky_ww_host::{
-    Dfu, Event, Node, Options, Reconnect, SealFor, UpdateError, check_image, reboot_into_trial, seal_for_node,
-    wait_confirmed,
+    Delivery, Dfu, Event, Node, Options, Reconnect, SealFor, UpdateError, check_image, reboot_into_trial,
+    seal_for_node, wait_confirmed,
 };
 use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
 use clap::{Args, Subcommand, ValueEnum, ValueHint};
@@ -92,9 +92,34 @@ pub struct FlashArgs {
     #[arg(long)]
     in_flight: Option<u8>,
 
+    /// How the plan travels: one call per step, or one stream (StageBulk) for links with a long round trip
+    #[arg(long, value_enum, default_value_t = Send::Auto)]
+    send: Send,
+
     /// Stop after staging: no reboot, no trial (`ww dfu reboot --into app` starts it)
     #[arg(long)]
     no_reboot: bool,
+}
+
+/// How `flash` sends the plan.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Send {
+    /// One stream when the device offers it and the round trip is 20 ms or more, else steps
+    Auto,
+    /// One call per step
+    Steps,
+    /// One stream, when the device offers it
+    Bulk,
+}
+
+impl From<Send> for Delivery {
+    fn from(send: Send) -> Self {
+        match send {
+            Send::Auto => Delivery::Auto,
+            Send::Steps => Delivery::Steps,
+            Send::Bulk => Delivery::Bulk,
+        }
+    }
 }
 
 /// What `reboot` reboots into.
@@ -369,6 +394,7 @@ async fn flash(args: FlashArgs, device: DynClient, selection: &Selection, meta: 
     let options = Options {
         geometry: Some(node.geometry),
         in_flight: args.in_flight,
+        delivery: args.send.into(),
         ..Options::default()
     };
     let started = Instant::now();
