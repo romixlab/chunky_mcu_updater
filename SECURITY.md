@@ -159,7 +159,7 @@ SEC-5 bounds that with a retry budget.
 
 ## The WireWeaver input path
 
-`chunky_ww` serves `ww_dfu` (`UpdateNode`, `BootControl`, `Inventory`, `Stage`) on the engine above. Every call
+`chunky_ww` serves `ww_dfu` (`UpdateNode`, `BootControl`, `Inventory`, `Stage`, `StageBulk`) on the engine above. Every call
 comes from a host that may be broken or hostile, over a link that loses requests and replies. What it adds to
 the plan rules, and what it does not change:
 
@@ -171,6 +171,15 @@ the plan rules, and what it does not change:
   before it is copied (length against `max_piece`, offset and length against the chunk, `dst` against the
   geometry), must continue exactly where the chunk stands, and must name the same `dst` and hash as the pieces
   before it. Nothing is written until the chunk is complete, its hash checked by the engine.
+- **The bulk stream.** `StageBulk` delivers the body as segments of bytes; `chunky::StepStream` frames them into
+  encoded steps for `Applier::step`, the reader of an encoded plan. It buffers one step at most (13 + a chunk) and
+  refuses a step from its head, before a byte of its data is buffered: an unknown op, a WRITE whose count is not
+  one chunk, a step when none is left, a step longer than what is left of the header's body length. A segment is
+  bounded before it is used: longer than `max_piece` or past `total_len` (the header's body length, checked at
+  `begin_bulk`) fails the session; at any offset but the one the node is at it is a gap and touches nothing. A
+  failed session is over: nothing more is accepted until a new `begin`, and `finish` answers the failure. Staging
+  is `finish`, the same check of the whole image as for steps. The `event` stream carries progress only, bounded
+  to `EVENTS_MAX` queued events.
 - **Resends.** A call for a step already run is answered `Ok` only when it is one of the last `RESEND_WINDOW`
   steps, it is exactly that step (op, chunks, hash) and, for a program, the chunk in DFU still has that hash; a
   resent piece only when its bytes are the ones in the chunk (or in DFU). No resend makes a flash operation.
@@ -183,8 +192,9 @@ the plan rules, and what it does not change:
   is P2625#21oct-1148).
 - **Boot state.** `confirm` writes only on the trial image; `revert` on the trial image only refuses later
   confirms (the next reset reverts), on a staged one it withdraws it before the switch starts.
-- **Garbage.** Hostile call sequences, with power cut anywhere in them, are fuzzed
-  (`chunky_sim/tests/fuzz.rs`, `ww_calls_from_a_hostile_host`): nothing panics, nothing outside DFU's image part
+- **Garbage.** Hostile call sequences, bulk calls among them, and hostile bulk streams (truncated, oversized,
+  changed, a second plan behind the body, segments out of order), with power cut anywhere in them, are fuzzed
+  (`chunky_sim/tests/fuzz.rs`, `ww_calls_from_a_hostile_host`, `bulk_streams_from_a_hostile_host`): nothing panics, nothing outside DFU's image part
   changes except STATE by a finish or a withdrawal, and an honest update settles afterwards.
 
 What a hostile host can still do here: what a hostile plan can (erase and rewrite DFU, then fail), withdraw a

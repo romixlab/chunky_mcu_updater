@@ -5,7 +5,7 @@ use chunky::manifest::manifest_header;
 use chunky_server::{Manifest, Policy, Release, plan};
 use chunky_sim::{Backend, FlashModel, SimNode};
 use chunky_ww::CUSTOM_NOT_BLANK;
-use chunky_ww::ww_dfu::{ChunkState, Error, MAX_CHUNKS_PAGE, Slot, Target};
+use chunky_ww::ww_dfu::{BulkStatus, ChunkState, Error, MAX_CHUNKS_PAGE, PlanAck, Slot, Target};
 
 use super::World;
 
@@ -37,10 +37,15 @@ impl Link {
     }
 
     fn lose(&mut self) -> bool {
+        self.chance(self.loss)
+    }
+
+    /// True with a chance of `per_mille`, from the link's own sequence.
+    pub fn chance(&mut self, per_mille: u64) -> bool {
         self.state ^= self.state << 13;
         self.state ^= self.state >> 7;
         self.state ^= self.state << 17;
-        self.state % 1000 < self.loss
+        self.state % 1000 < per_mille
     }
 
     /// One call: `None` when the host hears no reply.
@@ -190,6 +195,18 @@ pub struct Pushed {
     pub replans: u32,
     /// Times `begin` answered with a resumed session.
     pub resumed: u32,
+    /// Bulk: times a segment came back `Gap` (lost or reordered ahead of it).
+    pub gaps: u32,
+}
+
+/// How the host delivers a plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    /// `Stage`: one call per step, a WRITE in pieces.
+    Steps,
+    /// `StageBulk`: the body in segments of `segment` bytes, `window` of them sent before the host looks where the
+    /// node is.
+    Bulk { segment: usize, window: usize },
 }
 
 /// What the host does with a device: read its manifest, plan, begin, send every call with up to `in_flight`
@@ -257,11 +274,109 @@ pub fn push<M: FlashModel, B: Backend<M>>(
     }
 }
 
+/// What a host does with a device over `StageBulk`: read its manifest, plan, `begin_bulk`, stream the body in
+/// windows of segments, finish. The link loses segments and acknowledgements and swaps segments within a window;
+/// now and then it drops and the host begins again with the same header, which resumes the session. The host goes
+/// on from the node's `have`: an acknowledgement, else `progress`.
+pub fn push_bulk<M: FlashModel, B: Backend<M>>(
+    node: &mut SimNode<'_, M, B>,
+    world: &World,
+    release: &Release,
+    link: &mut Link,
+    pushed: &mut Pushed,
+    segment: usize,
+    window: usize,
+) -> Result<(), Stopped> {
+    'replan: loop {
+        let manifest = read_manifest::<M, B>(node, world, link)?;
+        let plan = plan(&world.geometry, &manifest, release, &world.store, &Policy::default()).expect("a plan");
+        let encoded = plan.encode();
+        let (header, body) = encoded.split_at(chunky::PLAN_HEADER_LEN);
+        let total = body.len() as u32;
+        let begin = |node: &mut SimNode<'_, M, B>, link: &mut Link| loop {
+            match until_heard(link, || node.begin_bulk(Target::Live, header, total, 0)) {
+                Ok(session) => break Ok(session),
+                Err(Error::Busy) => until_heard(link, || node.abort()),
+                Err(e) => break Err(Stopped::Failed(e)),
+            }
+        };
+        let session = begin(node, link)?;
+        assert_eq!(session.steps.get() as usize, plan.steps.len());
+        if session.resumed {
+            pushed.resumed += 1;
+        }
+        let mut at = session.resume_byte.get();
+        loop {
+            // A window of segments, maybe two swapped on the way; each one or its acknowledgement may be lost.
+            let mut sent: Vec<u32> = (0..window as u32)
+                .map(|k| at + k * segment as u32)
+                .take_while(|&offset| offset < total)
+                .collect();
+            if sent.len() > 1 && link.chance(link.loss) {
+                let i = (at as usize / segment) % (sent.len() - 1);
+                sent.swap(i, i + 1);
+            }
+            let mut heard: Option<PlanAck> = None;
+            for offset in sent {
+                let end = (offset as usize + segment).min(body.len());
+                pushed.calls += 1;
+                if let Some(Some(ack)) = link.call(|| node.segment(offset, &body[offset as usize..end])) {
+                    if ack.status == BulkStatus::Gap {
+                        pushed.gaps += 1;
+                    }
+                    // An end (complete or failed) is what counts; else the last one heard.
+                    if !matches!(
+                        heard.map(|h| h.status),
+                        Some(BulkStatus::Failed(_) | BulkStatus::Complete)
+                    ) {
+                        heard = Some(ack);
+                    }
+                }
+            }
+            match heard.map(|ack| ack.status) {
+                Some(BulkStatus::Complete) => break,
+                Some(BulkStatus::Failed(Error::Custom(CUSTOM_NOT_BLANK))) => {
+                    pushed.replans += 1;
+                    continue 'replan;
+                }
+                Some(BulkStatus::Failed(e)) => return Err(Stopped::Failed(e)),
+                Some(BulkStatus::Gap | BulkStatus::Receiving) | None => {}
+            }
+            if link.chance(link.loss / 4) {
+                // The link drops: the session is still on the node, and the same header resumes it.
+                let session = begin(node, link)?;
+                assert!(session.resumed, "the node lost a session without a reset");
+                pushed.resumed += 1;
+                at = session.resume_byte.get();
+                continue;
+            }
+            match until_heard(link, || node.progress()) {
+                Ok(progress) if progress.plan_offset.get() == total => break,
+                Ok(progress) => at = progress.plan_offset.get(),
+                Err(e) => match until_heard(link, || node.finish()) {
+                    // The session failed and the acknowledgement saying so was lost: `finish` says why.
+                    Err(Error::Custom(CUSTOM_NOT_BLANK)) => {
+                        pushed.replans += 1;
+                        continue 'replan;
+                    }
+                    Err(failed) => return Err(Stopped::Failed(failed)),
+                    Ok(_) => return Err(Stopped::Failed(e)),
+                },
+            }
+        }
+        return match until_heard(link, || node.finish()) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(Stopped::Failed(e)),
+        };
+    }
+}
+
 /// The application serves `ww_dfu` with `chunky_ww`; the host reaches it over `link`. A node is made at every
 /// boot, as the firmware makes it at start.
 pub struct OverWw {
     pub link: Link,
     pub limits: chunky_ww::Limits,
+    pub delivery: Delivery,
     pub pushed: Pushed,
 }
 
@@ -270,7 +385,19 @@ impl OverWw {
         Self {
             link,
             limits,
+            delivery: Delivery::Steps,
             pushed: Pushed::default(),
+        }
+    }
+
+    /// The host streams the plan over `StageBulk`: segments of `max_piece`, `window` at a time.
+    pub fn bulk(link: Link, limits: chunky_ww::Limits, window: usize) -> Self {
+        Self {
+            delivery: Delivery::Bulk {
+                segment: limits.max_piece as usize,
+                window,
+            },
+            ..Self::new(link, limits)
         }
     }
 }
@@ -287,7 +414,7 @@ pub fn limits(max_piece: u32, in_flight: u8) -> chunky_ww::Limits {
 impl<M: FlashModel, B: Backend<M>> super::Client<M, B> for OverWw {
     fn confirm(&mut self, device: &chunky_sim::Device<M, B>) -> bool {
         let mut word = [0; 32];
-        let mut buf = vec![0; 2 * device.geometry.chunk as usize];
+        let mut buf = vec![0; chunky_ww::buf_len(&device.geometry)];
         let Ok(mut node) = device.node(self.limits, &mut word[..M::WRITE_SIZE], &mut buf) else {
             return false;
         };
@@ -296,7 +423,7 @@ impl<M: FlashModel, B: Backend<M>> super::Client<M, B> for OverWw {
 
     fn session(&mut self, device: &chunky_sim::Device<M, B>, world: &World) -> Option<usize> {
         let mut word = [0; 32];
-        let mut buf = vec![0; 2 * device.geometry.chunk as usize];
+        let mut buf = vec![0; chunky_ww::buf_len(&device.geometry)];
         let mut node = match device.node(self.limits, &mut word[..M::WRITE_SIZE], &mut buf) {
             Ok(node) => node,
             Err(e) => {
@@ -304,7 +431,19 @@ impl<M: FlashModel, B: Backend<M>> super::Client<M, B> for OverWw {
                 return None;
             }
         };
-        match push::<M, B>(&mut node, world, &world.new_release, &mut self.link, &mut self.pushed) {
+        let pushed = match self.delivery {
+            Delivery::Steps => push::<M, B>(&mut node, world, &world.new_release, &mut self.link, &mut self.pushed),
+            Delivery::Bulk { segment, window } => push_bulk::<M, B>(
+                &mut node,
+                world,
+                &world.new_release,
+                &mut self.link,
+                &mut self.pushed,
+                segment,
+                window,
+            ),
+        };
+        match pushed {
             Ok(()) => Some(0),
             Err(stopped) => {
                 assert!(

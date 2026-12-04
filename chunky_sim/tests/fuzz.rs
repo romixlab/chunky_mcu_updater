@@ -623,6 +623,34 @@ enum WwCall {
     Revert,
     Chunks(bool, u16, u16),
     Digest(bool),
+    /// `begin_bulk` with a header as `Begin` has it, the honest body length plus this much, and an `ack_every`.
+    BeginBulk(HeaderKind, i32, u32),
+    /// A `StageBulk::plan` segment.
+    Segment(Offset, Data),
+    /// The next segments of the honest body from where the node is, this many of 1024 bytes.
+    HonestBulk(u8),
+}
+
+/// Where a hostile segment says it goes.
+#[derive(Clone, Debug)]
+enum Offset {
+    /// Where the node is (`Progress::plan_offset`).
+    Have,
+    /// That far behind or ahead of it.
+    Off(i32),
+    Any(u32),
+}
+
+/// What a hostile segment holds.
+#[derive(Clone, Debug)]
+enum Data {
+    /// This many bytes of the honest body at the offset (cut short at its end).
+    Honest(u16),
+    /// The honest bytes with one changed.
+    Flipped(u16, u16, u8),
+    Junk(Vec<u8>),
+    /// The start of a second plan, header and all.
+    SecondPlan(u16),
 }
 
 #[derive(Clone, Debug)]
@@ -666,6 +694,30 @@ fn ww_call() -> impl Strategy<Value = WwCall> {
         1 => Just(WwCall::Revert),
         1 => (any::<bool>(), chunk_no(), any::<u16>()).prop_map(|(a, f, c)| WwCall::Chunks(a, f, c)),
         1 => any::<bool>().prop_map(WwCall::Digest),
+        2 => (
+            prop_oneof![
+                3 => Just(HeaderKind::Real),
+                1 => (0..PLAN_HEADER_LEN, 1..=255u8).prop_map(|(at, x)| HeaderKind::Flipped(at, x)),
+            ],
+            prop_oneof![4 => Just(0i32), 1 => -20i32..20, 1 => any::<i32>()],
+            prop_oneof![Just(0u32), 1u32..5000],
+        )
+            .prop_map(|(h, d, a)| WwCall::BeginBulk(h, d, a)),
+        6 => (
+            prop_oneof![
+                4 => Just(Offset::Have),
+                1 => (-3000i32..3000).prop_map(Offset::Off),
+                1 => any::<u32>().prop_map(Offset::Any),
+            ],
+            prop_oneof![
+                4 => (0u16..1100).prop_map(Data::Honest),
+                2 => (1u16..1100, any::<u16>(), 1..=255u8).prop_map(|(n, at, x)| Data::Flipped(n, at, x)),
+                1 => prop::collection::vec(any::<u8>(), 0..1100).prop_map(Data::Junk),
+                1 => (0u16..1100).prop_map(Data::SecondPlan),
+            ],
+        )
+            .prop_map(|(o, d)| WwCall::Segment(o, d)),
+        6 => (1u8..12).prop_map(WwCall::HonestBulk),
     ]
 }
 
@@ -698,13 +750,18 @@ proptest! {
         let mut state_written = false;
         {
             let mut word = [0; 32];
-            let mut buf = vec![0; 2 * geometry.chunk as usize];
+            let mut buf = vec![0; chunky_ww::buf_len(&geometry)];
             let mut node = device.node(limits(1024, 4), &mut word, &mut buf).unwrap();
             let manifest = read_manifest::<chunky_sim::H7, Swap>(&mut node, &world, &mut Link::perfect()).unwrap();
             let honest = chunky_server::plan(
                 &geometry, &manifest, &world.new_release, &world.store, &chunky_server::Policy::default(),
             ).unwrap();
-            let header = honest.encode()[..PLAN_HEADER_LEN].to_vec();
+            let encoded = honest.encode();
+            let header = encoded[..PLAN_HEADER_LEN].to_vec();
+            let body = encoded[PLAN_HEADER_LEN..].to_vec();
+            let second = chunky_server::plan(
+                &geometry, &manifest, &world.old_release, &world.store, &chunky_server::Policy::default(),
+            ).unwrap().encode();
             let honest = calls(&honest, 1024);
             let first_of = |step: u32| honest.iter().position(|c| c.index() == step).unwrap_or(0);
             let mut cursor = 0;
@@ -713,19 +770,57 @@ proptest! {
             }
             let mut page = [ChunkState::Blank; 64];
             let slot = |active: bool| if active { Slot::Active } else { Slot::Inactive };
+            let header_of = |kind: &HeaderKind| match kind {
+                HeaderKind::Real => header.clone(),
+                HeaderKind::Flipped(at, x) => {
+                    let mut h = header.clone();
+                    h[*at] ^= x;
+                    h
+                }
+                HeaderKind::Any(bytes) => bytes.clone(),
+            };
+            let honest_at = |at: u32, n: u16| {
+                let from = (at as usize).min(body.len());
+                body[from..(from + n as usize).min(body.len())].to_vec()
+            };
             for call in &sequence {
+                let have = node.progress().map_or(0, |p| p.plan_offset.get());
                 match call {
                     WwCall::Begin(kind) => {
-                        let bytes = match kind {
-                            HeaderKind::Real => header.clone(),
-                            HeaderKind::Flipped(at, x) => {
-                                let mut h = header.clone();
-                                h[*at] ^= x;
-                                h
-                            }
-                            HeaderKind::Any(bytes) => bytes.clone(),
+                        let _ = node.begin(Target::Live, &header_of(kind));
+                    }
+                    WwCall::BeginBulk(kind, delta, ack_every) => {
+                        let total = (body.len() as u32).wrapping_add_signed(*delta);
+                        let _ = node.begin_bulk(Target::Live, &header_of(kind), total, *ack_every);
+                    }
+                    WwCall::Segment(offset, data) => {
+                        let at = match offset {
+                            Offset::Have => have,
+                            Offset::Off(d) => have.wrapping_add_signed(*d),
+                            Offset::Any(at) => *at,
                         };
-                        let _ = node.begin(Target::Live, &bytes);
+                        let bytes = match data {
+                            Data::Honest(n) => honest_at(at, *n),
+                            Data::Flipped(n, i, x) => {
+                                let mut bytes = honest_at(at, *n);
+                                if !bytes.is_empty() {
+                                    let i = *i as usize % bytes.len();
+                                    bytes[i] ^= x;
+                                }
+                                bytes
+                            }
+                            Data::Junk(bytes) => bytes.clone(),
+                            Data::SecondPlan(n) => second[..(*n as usize).min(second.len())].to_vec(),
+                        };
+                        let _ = node.segment(at, &bytes);
+                    }
+                    WwCall::HonestBulk(n) => {
+                        let mut at = have;
+                        for _ in 0..*n {
+                            let bytes = honest_at(at, 1024);
+                            let _ = node.segment(at, &bytes);
+                            at += bytes.len() as u32;
+                        }
                     }
                     WwCall::Erase(i, b) => { let _ = node.erase(*i, *b); }
                     WwCall::Copy(i, d, s, h) => { let _ = node.copy(*i, *d, *s, *h); }
@@ -751,6 +846,7 @@ proptest! {
                     WwCall::Digest(a) => { let _ = node.manifest_digest(slot(*a)); }
                 }
                 let _ = node.node();
+                while node.next_event().is_some() {}
             }
         }
         device.flash.borrow_mut().disarm();
@@ -766,6 +862,137 @@ proptest! {
         }
         // Whatever the calls left behind, the device boots a release and an honest update settles.
         let mut client = OverWw::new(Link::new(7, 50), limits(1024, 4));
+        common::run_update_by(&device, &world, App::Good, &[], &mut client);
+    }
+}
+
+/// How a hostile bulk stream differs from the honest body.
+#[derive(Clone, Debug)]
+enum Hostile {
+    /// Cut short: this share of it, per mille.
+    Truncated(u16),
+    /// Junk after the end.
+    Oversized(Vec<u8>),
+    /// A second plan, header and all, after the end.
+    SecondPlan,
+    /// One byte changed.
+    Flipped(u32, u8),
+    /// Junk in place of what is at this share of it, per mille.
+    Spliced(u16, Vec<u8>),
+}
+
+fn hostile() -> impl Strategy<Value = Hostile> {
+    prop_oneof![
+        (0u16..1000).prop_map(Hostile::Truncated),
+        prop::collection::vec(any::<u8>(), 1..600).prop_map(Hostile::Oversized),
+        Just(Hostile::SecondPlan),
+        (any::<u32>(), 1..=255u8).prop_map(|(at, x)| Hostile::Flipped(at, x)),
+        (0u16..1000, prop::collection::vec(any::<u8>(), 1..40)).prop_map(|(at, j)| Hostile::Spliced(at, j)),
+    ]
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    /// A hostile bulk stream into `chunky_ww` on the B135 layout: the honest body truncated, oversized, changed,
+    /// with a second plan behind it, cut into segments of any size, some sent out of order, a power cut somewhere
+    /// maybe. Nothing panics, nothing outside DFU's image part changes, the image is staged only when DFU holds the
+    /// release, and an honest update then settles.
+    #[test]
+    fn bulk_streams_from_a_hostile_host(
+        edits in prop::collection::vec(hostile(), 0..3),
+        sizes in prop::collection::vec(1usize..=1024, 1..24),
+        swaps in prop::collection::vec((any::<u16>(), any::<u16>()), 0..3),
+        ack_every in prop_oneof![Just(0u32), 1u32..4000],
+        cut in prop::option::of((0u64..200, any::<u64>())),
+    ) {
+        use chunky_ww::ww_dfu::{BulkStatus, Target};
+        use common::ww::{Link, OverWw, limits, read_manifest};
+
+        let world = World::with_geometry(chunky::chips::STM32H725IG, signer());
+        let device = world.device::<chunky_sim::H7>();
+        device.boot().unwrap();
+        let geometry = world.geometry;
+        let spare = chunky::Region {
+            offset: geometry.dfu.offset + geometry.active.len,
+            len: geometry.dfu.len - geometry.active.len,
+        };
+        let kept = [geometry.floor, geometry.active, spare];
+        let before: Vec<Vec<u8>> = kept.iter().map(|r| device.dump(*r)).collect();
+        let mut staged = false;
+        {
+            let mut word = [0; 32];
+            let mut buf = vec![0; chunky_ww::buf_len(&geometry)];
+            let mut node = device.node(limits(1024, 1), &mut word, &mut buf).unwrap();
+            let manifest = read_manifest::<chunky_sim::H7, Swap>(&mut node, &world, &mut Link::perfect()).unwrap();
+            let policy = chunky_server::Policy::default();
+            let honest = chunky_server::plan(&geometry, &manifest, &world.new_release, &world.store, &policy).unwrap();
+            let encoded = honest.encode();
+            let (header, body) = encoded.split_at(PLAN_HEADER_LEN);
+            let mut stream = body.to_vec();
+            for edit in &edits {
+                match edit {
+                    Hostile::Truncated(share) => stream.truncate(stream.len() * *share as usize / 1000),
+                    Hostile::Oversized(junk) => stream.extend(junk),
+                    Hostile::SecondPlan => {
+                        let second = chunky_server::plan(&geometry, &manifest, &world.old_release, &world.store, &policy);
+                        stream.extend(second.unwrap().encode());
+                    }
+                    Hostile::Flipped(at, x) if !stream.is_empty() => {
+                        let at = *at as usize % stream.len();
+                        stream[at] ^= x;
+                    }
+                    Hostile::Spliced(share, junk) => {
+                        let at = stream.len() * *share as usize / 1000;
+                        let end = (at + junk.len()).min(stream.len());
+                        stream.splice(at..end, junk.iter().copied());
+                    }
+                    Hostile::Flipped(..) => {}
+                }
+            }
+            let mut segments = Vec::new();
+            let mut at = 0;
+            for size in sizes.iter().cycle() {
+                if at >= stream.len() {
+                    break;
+                }
+                let end = (at + size).min(stream.len());
+                segments.push((at as u32, &stream[at..end]));
+                at = end;
+            }
+            for (a, b) in &swaps {
+                if !segments.is_empty() {
+                    let n = segments.len();
+                    segments.swap(*a as usize % n, *b as usize % n);
+                }
+            }
+            if let Some((after, seed)) = cut {
+                device.flash.borrow_mut().cut_after(after, seed);
+            }
+            if node.begin_bulk(Target::Live, header, body.len() as u32, ack_every).is_ok() {
+                let mut complete = false;
+                for (offset, data) in segments {
+                    if let Some(ack) = node.segment(offset, data) {
+                        prop_assert!(ack.have.get() <= body.len() as u32);
+                        complete |= ack.status == BulkStatus::Complete;
+                    }
+                    while node.next_event().is_some() {}
+                }
+                let finished = node.finish();
+                prop_assert!(finished.is_err() || complete, "staged without the whole body: {finished:?}");
+                staged = finished.is_ok();
+            }
+        }
+        device.flash.borrow_mut().disarm();
+        device.flash.borrow_mut().power_on();
+        for (region, was) in kept.iter().zip(&before) {
+            prop_assert!(device.dump(*region) == *was, "a region outside DFU's image changed: {region:?}");
+        }
+        if staged {
+            let image = chunky::Region { offset: geometry.dfu.offset, len: geometry.active.len };
+            prop_assert!(device.dump(image) == world.new, "staged, but DFU does not hold the release");
+        }
+        let mut client = OverWw::bulk(Link::new(7, 50), limits(1024, 1), 8);
         common::run_update_by(&device, &world, App::Good, &[], &mut client);
     }
 }

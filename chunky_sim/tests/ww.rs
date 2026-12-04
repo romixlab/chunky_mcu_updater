@@ -9,9 +9,10 @@ use chunky::{BootState as ChunkyState, RESEND_WINDOW};
 use chunky_server::{Manifest, Plan, Policy, Release, plan};
 use chunky_sim::{Device, H7, H7Mini, SIM_PRODUCT, SimNode, Swap};
 use chunky_ww::ww_dfu::{
-    self, BootState, ChunkState, Error, MAX_CHUNKS_PAGE, Outcome, Profile, Role, Slot, SlotSwitch, Target,
+    self, BootState, BulkStatus, ChunkState, Error, MAX_CHUNKS_PAGE, Outcome, PlanAck, Profile, Role, Slot, SlotSwitch,
+    StageEvent, Target,
 };
-use chunky_ww::ww_si::Index;
+use chunky_ww::ww_si::{self, Index};
 use chunky_ww::{CUSTOM_NOT_BLANK, Limits};
 use common::ww::{Call, Link, OverWw, Pushed, calls, limits, push, read_manifest};
 use common::{App, World, run_update_by, signer};
@@ -31,7 +32,7 @@ fn h725() -> World {
 /// Runs a node on `device` in a closure, as the firmware has it during one boot.
 fn with_node<R>(device: &Device<H7>, limits: Limits, f: impl FnOnce(&mut SimNode<'_, H7, Swap>) -> R) -> R {
     let mut word = [0; 32];
-    let mut buf = vec![0; 2 * device.geometry.chunk as usize];
+    let mut buf = vec![0; chunky_ww::buf_len(&device.geometry)];
     let mut node = device.node(limits, &mut word, &mut buf).expect("a node");
     f(&mut node)
 }
@@ -51,6 +52,40 @@ fn plan_on(node: &mut SimNode<'_, H7, Swap>, world: &World, release: &Release) -
 
 fn header(plan: &Plan) -> Vec<u8> {
     plan.encode()[..PLAN_HEADER_LEN].to_vec()
+}
+
+fn body(plan: &Plan) -> Vec<u8> {
+    plan.encode()[PLAN_HEADER_LEN..].to_vec()
+}
+
+/// Body offset of each step of `body`.
+fn step_offsets(body: &[u8]) -> Vec<usize> {
+    let mut offsets = Vec::new();
+    let mut at = 0;
+    while at < body.len() {
+        offsets.push(at);
+        at += chunky::plan::step_len(&chunky::plan::read_step(&body[at..]).expect("an honest step"));
+    }
+    offsets
+}
+
+/// `body[from..to]` in segments of `len`: the acknowledgements the node gave.
+fn stream(node: &mut SimNode<'_, H7, Swap>, body: &[u8], from: usize, to: usize, len: usize) -> Vec<PlanAck> {
+    (from..to)
+        .step_by(len)
+        .filter_map(|at| node.segment(at as u32, &body[at..(at + len).min(to)]))
+        .collect()
+}
+
+fn ack(have: usize, status: BulkStatus) -> PlanAck {
+    PlanAck {
+        have: Index::new(have as u32),
+        status,
+    }
+}
+
+fn events(node: &mut SimNode<'_, H7, Swap>) -> Vec<StageEvent> {
+    std::iter::from_fn(|| node.next_event()).collect()
 }
 
 /// Sends `calls` in order, each answered `Ok`.
@@ -98,7 +133,7 @@ fn node_says_who_it_is() {
             (ww_dfu::SecurityCounter(1), BootState::Confirmed)
         );
         assert_eq!(info.last_result.outcome, Outcome::Nothing);
-        assert!(info.offers.boot_control && info.offers.inventory && info.offers.stage && !info.offers.stage_bulk);
+        assert!(info.offers.boot_control && info.offers.inventory && info.offers.stage && info.offers.stage_bulk);
 
         // The digest of ACTIVE is the release's: the host knows every chunk without reading them.
         assert_eq!(info.manifest_digest, None);
@@ -344,6 +379,223 @@ fn begin_with_the_same_header_resumes() {
     });
 }
 
+/// The body in segments of every size the framer must take apart (a byte, part of a head, across steps), with an
+/// acknowledgement every 1 KB and at the end; the events tell how far it got and how it ended.
+#[test]
+fn a_bulk_stream_stages_the_image() {
+    let world = h725();
+    let device = booted(&world);
+    with_node(&device, limits(1024, 1), |node| {
+        let plan = plan_on(node, &world, &world.new_release);
+        let body = body(&plan);
+        let session = node
+            .begin_bulk(Target::Live, &header(&plan), body.len() as u32, 1024)
+            .unwrap();
+        assert_eq!(
+            (session.resumed, session.resume_byte.get(), session.steps.get() as usize),
+            (false, 0, plan.steps.len())
+        );
+        let mut acks = Vec::new();
+        let mut at = 0;
+        for len in [1, 2, 13, 100, 1024, 7, 1000].iter().cycle() {
+            let end = (at + len).min(body.len());
+            acks.extend(node.segment(at as u32, &body[at..end]));
+            at = end;
+            assert_eq!(node.progress().unwrap().plan_offset.get() as usize, at);
+            if at == body.len() {
+                break;
+            }
+        }
+        let (last, receiving) = acks.split_last().unwrap();
+        assert_eq!(*last, ack(body.len(), BulkStatus::Complete));
+        assert!(receiving.len() >= body.len() / 1024 / 2, "{receiving:?}");
+        let mut before = 0;
+        for a in receiving {
+            assert_eq!(a.status, BulkStatus::Receiving);
+            assert!(a.have.get() >= before + 1024);
+            before = a.have.get();
+        }
+        let steps = plan.steps.len() as u32;
+        assert_eq!(
+            events(node).last(),
+            Some(&StageEvent::Applying {
+                done: ww_si::Count::new(steps),
+                total: ww_si::Count::new(steps)
+            })
+        );
+        assert_eq!(node.finish(), Ok(BootState::Staged));
+        let len = world.geometry.image_len();
+        assert_eq!(
+            events(node),
+            [
+                StageEvent::Verifying {
+                    done: ww_si::Bytes::new(len),
+                    total: ww_si::Bytes::new(len)
+                },
+                StageEvent::Finished(BootState::Staged)
+            ]
+        );
+    });
+    let (image, state) = device.boot_running().unwrap().unwrap();
+    assert_eq!((image.version, state), (2, ChunkyState::Trial));
+}
+
+/// A host that lost its place begins again with the same header: the step that was in flight is sent again from
+/// its first byte. A segment anywhere else is a gap, answered once.
+#[test]
+fn bulk_resumes_at_the_step_in_flight() {
+    let world = h725();
+    let device = booted(&world);
+    with_node(&device, limits(1024, 1), |node| {
+        let plan = plan_on(node, &world, &world.new_release);
+        let (header, body) = (header(&plan), body(&plan));
+        let total = body.len() as u32;
+        let offsets = step_offsets(&body);
+        let write = (20..offsets.len())
+            .find(|&i| body[offsets[i]] == chunky::Step::WRITE_TAG)
+            .unwrap();
+        let cut = offsets[write] + 13 + 100;
+        node.begin_bulk(Target::Live, &header, total, 0).unwrap();
+        assert_eq!(stream(node, &body, 0, cut, 1024), []);
+        assert_eq!(node.progress().unwrap().plan_offset.get() as usize, cut);
+        assert_eq!(node.erase(0, 0), Err(Error::Busy), "no step calls into a bulk session");
+
+        let session = node.begin_bulk(Target::Live, &header, total, 0).unwrap();
+        assert_eq!(
+            (
+                session.resumed,
+                session.resume_step.get(),
+                session.resume_byte.get() as usize
+            ),
+            (true, write as u32, offsets[write])
+        );
+        let at = |at: usize| (at as u32, &body[at..at + 50]);
+        let (offset, data) = at(cut);
+        assert_eq!(node.segment(offset, data), Some(ack(offsets[write], BulkStatus::Gap)));
+        let (offset, data) = at(cut + 50);
+        assert_eq!(node.segment(offset, data), None, "a gap is answered once");
+        // Another plan while this one is open: abort first.
+        let other = plan_on(node, &world, &world.old_release);
+        assert_eq!(
+            node.begin_bulk(Target::Live, &self::header(&other), total, 0),
+            Err(Error::Busy)
+        );
+        // The step calls take the session over at the step boundary, and the bulk calls take it back.
+        let session = node.begin(Target::Live, &header).unwrap();
+        assert_eq!((session.resumed, session.resume_step.get()), (true, write as u32));
+        let session = node.begin_bulk(Target::Live, &header, total, 0).unwrap();
+        assert_eq!(session.resume_byte.get() as usize, offsets[write]);
+        assert_eq!(
+            stream(node, &body, offsets[write], body.len(), 1024),
+            [ack(body.len(), BulkStatus::Complete)]
+        );
+        assert_eq!(node.finish(), Ok(BootState::Staged));
+    });
+}
+
+/// Streams that break the plan: each fails the session with a reason, which `finish` answers too, and nothing is
+/// written for the step that broke it. A new `begin_bulk` starts over.
+#[test]
+fn a_bulk_stream_that_breaks_the_plan_fails() {
+    let world = h725();
+    let device = booted(&world);
+    let dfu = world.geometry.dfu;
+    with_node(&device, limits(1024, 1), |node| {
+        let plan = plan_on(node, &world, &world.new_release);
+        let (header, body) = (header(&plan), body(&plan));
+        let total = body.len() as u32;
+        let begin = |node: &mut SimNode<'_, H7, Swap>| node.begin_bulk(Target::Live, &header, total, 0).unwrap();
+
+        assert_eq!(
+            node.begin_bulk(Target::Live, &header, total + 1, 0),
+            Err(Error::BadHeader),
+            "total_len is the header's"
+        );
+        assert_eq!(node.progress(), Err(Error::NoSession));
+        assert_eq!(
+            node.segment(0, &body[..10]),
+            Some(ack(0, BulkStatus::Failed(Error::NoSession)))
+        );
+
+        let fails = |node: &mut SimNode<'_, H7, Swap>, data: &[u8], e: Error| {
+            begin(node);
+            let before = device.dump(dfu);
+            assert_eq!(node.segment(0, data), Some(ack(0, BulkStatus::Failed(e))), "{data:?}");
+            assert!(device.dump(dfu) == before, "written for a refused step");
+            assert_eq!(node.finish(), Err(e));
+            assert_eq!(node.segment(0, data), Some(ack(0, BulkStatus::Failed(e))));
+            assert_eq!(node.node().last_result.outcome, Outcome::Rejected);
+            assert!(events(node).ends_with(&[StageEvent::Failed(e)]));
+        };
+        // A piece larger than the node takes.
+        fails(node, &body[..1025], Error::PieceTooBig);
+        // An unknown op.
+        fails(node, &[9; 16], Error::BadHeader);
+        // A WRITE of 16 bytes: refused from its head.
+        let mut short = vec![chunky::Step::WRITE_TAG, 0, 0, 16, 0];
+        short.extend([0; 8 + 16]);
+        fails(node, &short, Error::OutOfRange);
+        // A COPY out of the slot.
+        let mut copy = vec![chunky::Step::COPY_TAG, 0xff, 0xff, 0, 0];
+        copy.extend([0; 8]);
+        fails(node, &copy, Error::OutOfRange);
+
+        // Bytes past the body: the whole of it, then a second plan behind it.
+        begin(node);
+        let acks = stream(node, &body, 0, body.len(), 1024);
+        assert_eq!(acks.last(), Some(&ack(body.len(), BulkStatus::Complete)));
+        let second = plan_on(node, &world, &world.old_release).encode();
+        assert_eq!(
+            node.segment(total, &second[..100]),
+            Some(ack(body.len(), BulkStatus::Failed(Error::OutOfRange)))
+        );
+        assert_eq!(node.finish(), Err(Error::OutOfRange));
+        // Abort forgets the failure; a new session starts over.
+        node.abort();
+        assert_eq!(node.finish(), Err(Error::NoSession));
+    });
+}
+
+/// The header's body length is outside the seal: one that ends inside the last step fails the stream at that
+/// step's head, and one that ends after it at the end of the stream.
+#[test]
+fn a_body_length_that_lies_fails_the_stream() {
+    let world = h725();
+    let device = booted(&world);
+    with_node(&device, limits(1024, 1), |node| {
+        let plan = plan_on(node, &world, &world.new_release);
+        let (header, body) = (header(&plan), body(&plan));
+        let body_len_at = PLAN_HEADER_LEN - chunky::DESCRIPTOR_LEN - 4;
+        let with_len = |len: u32| {
+            let mut h = header.clone();
+            h[body_len_at..body_len_at + 4].copy_from_slice(&len.to_le_bytes());
+            h
+        };
+        let last = *step_offsets(&body).last().unwrap();
+
+        let short = body.len() as u32 - 5;
+        node.begin_bulk(Target::Live, &with_len(short), short, 0).unwrap();
+        // Every segment after the failure is answered with it.
+        let acks = stream(node, &body, 0, short as usize, 1024);
+        assert!(!acks.is_empty());
+        assert!(
+            acks.iter()
+                .all(|a| *a == ack(last, BulkStatus::Failed(Error::OutOfRange)))
+        );
+        node.abort();
+
+        let long = body.len() as u32 + 3;
+        node.begin_bulk(Target::Live, &with_len(long), long, 0).unwrap();
+        let mut padded = body.clone();
+        padded.extend([0; 3]);
+        let acks = stream(node, &padded, 0, padded.len(), 1024);
+        assert_eq!(
+            acks.last().map(|a| a.status),
+            Some(BulkStatus::Failed(Error::BadHeader))
+        );
+    });
+}
+
 #[test]
 fn a_new_plan_after_abort_or_reset() {
     let world = h725();
@@ -501,6 +753,48 @@ fn lost_requests_and_replies_cost_only_resends() {
     }
 }
 
+/// Bulk over a link that loses segments and acknowledgements, swaps segments and drops now and then: gaps and
+/// resumes, never a new plan.
+#[test]
+fn bulk_over_a_lossy_link() {
+    let world = h725();
+    let mut all = Pushed::default();
+    for (seed, window, max_piece) in [(1, 1, 64), (2, 8, 128), (3, 16, 100), (4, 4, 256), (5, 32, 1024)] {
+        let device = world.device::<H7>();
+        let mut client = OverWw::bulk(Link::new(seed, 100), limits(max_piece, 1), window);
+        let seen = run_update_by(&device, &world, App::Good, &[], &mut client);
+        assert_eq!((seen.sessions, seen.trials), (1, 1), "window {window}");
+        assert_eq!(client.pushed.replans, 0, "a lost segment never needs a new plan");
+        all.gaps += client.pushed.gaps;
+        all.resumed += client.pushed.resumed;
+        all.calls += client.pushed.calls;
+    }
+    assert!(all.gaps > 10 && all.resumed > 2, "{all:?}");
+}
+
+/// A cut at every flash operation of a bulk update on the B135 layout, over a lossy link.
+#[test]
+fn h725ig_bulk_survives_a_cut_anywhere() {
+    let world = h725();
+    let device = world.device::<H7>();
+    let start = device.flash.borrow().ops();
+    let client = || OverWw::bulk(Link::new(1, 50), limits(1024, 1), 8);
+    run_update_by(&device, &world, App::Good, &[], &mut client());
+    let operations = device.flash.borrow().ops() - start;
+    assert!(
+        operations > 100,
+        "the run is suspiciously short: {operations} operations"
+    );
+    for cut in 0..operations {
+        for seed in 0..(seeds() / 8).max(1) {
+            let app = if cut % 2 == 0 { App::Good } else { App::Bad };
+            let device = world.device::<H7>();
+            let mut client = OverWw::bulk(Link::new(cut ^ seed << 32, 50), limits(1024, 1), 8);
+            run_update_by(&device, &world, app, &[(cut, seed * 1_000_003 + cut)], &mut client);
+        }
+    }
+}
+
 /// A cut at every flash operation of the update over `ww_dfu` on the B135 layout, with a link that loses calls.
 /// One way of tearing per cut by default (every operation of a 256 KB image on 128 KB sectors), `seeds()` / 8
 /// with more.
@@ -576,7 +870,7 @@ fn bank_backend() {
     let device = world.device_on::<G0, Bank>();
     device.boot().unwrap();
     let mut word = [0; 32];
-    let mut buf = vec![0; 2 * world.geometry.chunk as usize];
+    let mut buf = vec![0; chunky_ww::buf_len(&world.geometry)];
     {
         let mut node = device.node(limits(1024, 1), &mut word[..8], &mut buf).unwrap();
         push::<G0, Bank>(
@@ -618,7 +912,7 @@ fn withdrawing_a_staged_image_survives_a_cut() {
                 let device = world.device_on::<M, B>();
                 device.boot().unwrap();
                 let mut word = [0; 32];
-                let mut buf = vec![0; 2 * world.geometry.chunk as usize];
+                let mut buf = vec![0; chunky_ww::buf_len(&world.geometry)];
                 {
                     let mut node = device
                         .node(limits(1024, 1), &mut word[..M::WRITE_SIZE], &mut buf)

@@ -70,14 +70,15 @@ adding a dependency.
   const fn that lays out a part for a profile; a firmware build without a series feature fails), `chips.rs`
   (worked examples of it, the presets of the host tools), `descriptor.rs`
   (the sealed 128-byte image descriptor, `Trust` as the seal check, verify before decode), `floor.rs` (the version floor counter), `manifest.rs`,
-  `plan.rs` (wire formats), `apply.rs` (the engine that runs an untrusted plan), `ecc.rs` (`EccError`,
+  `plan.rs` (wire formats), `apply.rs` (the engine that runs an untrusted plan), `stream.rs` (a plan body in
+  pieces, framed into steps), `ecc.rs` (`EccError`,
   `try_read`, `Masked`; `EccError` for `ww_ecc_flash` behind feature `ww-ecc-flash`), `part.rs` (`Part`, `ReadOnly`), `backend.rs` (`BootBackend`).
 - `chunky_swap/` — the embassy-boot backend, `no_std`: `boot()` is the bootloader's whole decision,
   `SwapUpdater` the application's handle, `Guarded` the state partition as embassy-boot gets it.
 - `chunky_bank/` — the hardware bank swap backend, `no_std`: `boot()` again the whole decision, `BankUpdater`
   the application's handle, `BankSwitch` the SWAP_BANK option bit, `log.rs` the state log of write-once flags.
 - `chunky_ww/` — the device side of WireWeaver `ww_dfu`, `no_std`: `ChunkyNode` answers UpdateNode, BootControl,
-  Inventory and Stage on `Applier` and a `BootBackend`, puts WRITE pieces together, answers resends (APPLY-2).
+  Inventory, Stage and StageBulk on `Applier` and a `BootBackend`, puts WRITE pieces together, answers resends (APPLY-2).
   Needs wire_weaver (`ww_dfu`, `wire_weaver`, a git dependency); tested in `chunky_sim/tests/ww.rs` on `chips::STM32H725IG`.
 - `chunky_format/` — the wire format as fixed-layout and head+tail shrink_wrap types (format 2, PROTO-3:
   descriptor, plan header, steps, manifest), what `chunky` reads and `chunky_server` writes: `signed!`, golden

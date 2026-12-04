@@ -32,6 +32,7 @@ pub mod manifest;
 pub mod part;
 pub mod plan;
 pub mod series;
+pub mod stream;
 
 pub use apply::{Applied, Applier, ApplyError, RESEND_WINDOW, StepOp};
 pub use backend::{BootBackend, BootState};
@@ -42,3 +43,4 @@ pub use hash::ChunkHash;
 pub use manifest::ChunkState;
 pub use part::{Part, PartError, ReadOnly};
 pub use plan::{MAX_STEP_HEAD_LEN, PLAN_HEADER_LEN, PlanError, PlanHeader, Step, StepView};
+pub use stream::StepStream;

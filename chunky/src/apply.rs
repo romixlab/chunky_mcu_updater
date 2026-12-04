@@ -90,6 +90,7 @@ pub struct Applier<'g> {
     next_position: u32,
     step_count: u32,
     steps_left: u32,
+    body_len: u32,
     body_left: u32,
     /// The last steps run, by index modulo [`RESEND_WINDOW`].
     recent: [Option<StepId>; RESEND_WINDOW],
@@ -135,6 +136,7 @@ impl<'g> Applier<'g> {
             next_position: 0,
             step_count: header.step_count,
             steps_left: header.step_count,
+            body_len: header.body_len,
             body_left: header.body_len,
             recent: [None; RESEND_WINDOW],
         })
@@ -257,6 +259,21 @@ impl<'g> Applier<'g> {
     /// Steps of the plan, from its header.
     pub fn step_count(&self) -> u32 {
         self.step_count
+    }
+
+    /// Bytes of the plan after its header, from its header.
+    pub fn body_len(&self) -> u32 {
+        self.body_len
+    }
+
+    /// Bytes of the body the steps run so far took: the offset of the next step in the body.
+    pub fn body_done(&self) -> u32 {
+        self.body_len - self.body_left
+    }
+
+    /// Bytes of the body the plan still owes.
+    pub fn body_left(&self) -> u32 {
+        self.body_left
     }
 
     /// True when `header` is byte for byte the header this plan began with: the same session (SPEC §9.2).

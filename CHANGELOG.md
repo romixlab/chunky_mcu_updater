@@ -5,7 +5,15 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `chunky_ww` serves `StageBulk`: the plan body as one stream, acknowledged at the end, on a gap or periodically (NET-3).
+- `chunky_ww` queues `Stage::event` progress and outcome events for the firmware to send (`next_event`, NET-3).
+- `chunky::StepStream` frames a plan body that arrives in pieces into steps for the engine (NET-3).
+
 ### Changed
+
+- `ChunkyNode::new` takes `chunky_ww::buf_len` bytes: a chunk of scratch and the longest step (NET-3).
 
 - Docs name the Portwright repo `portwright` (was `typec_dongle`, renamed).
 

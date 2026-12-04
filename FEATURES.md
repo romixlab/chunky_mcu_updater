@@ -222,8 +222,8 @@ Design: [SECURITY.md](SECURITY.md).
   `max(floor, running counter)` once confirmed; slot manifest digest = `chunky::manifest::slot_digest`, the same
   as `Release::manifest_digest` on the server. Tested on the STM32H725IG layout (`chips::STM32H725IG`, B135):
   whole updates with lost requests and replies at `in_flight` 1 to 8, a power cut at every flash operation, the
-  error paths one by one, hostile call sequences (`fuzz.rs`), the bank backend. Open: StageBulk and the `event`
-  stream; the host driver and the CLI (NET-2); on hardware with B135 (vb135 BOOT-2).
+  error paths one by one, hostile call sequences (`fuzz.rs`), the bank backend. StageBulk and the `event`
+  stream are NET-3. Open: on hardware with B135 (vb135 BOOT-2).
 - 🚧 **NET-2 ww-dfu-host** — `chunky_ww_host`, the host side of `chunky_ww`: `Node::open` (NodeInfo, layout from
   the chip presets by geometry id), `Node::stage` (manifest over `Inventory::chunks`, plan, steps with up to
   `StageLimits::in_flight` in flight, lost replies resumed from `Stage::progress`, `OutOfOrder` followed,
@@ -237,6 +237,18 @@ Design: [SECURITY.md](SECURITY.md).
   `ww-chunky` binary over it; wire_weaver's `ww dfu status/confirm/revert` (CLT-33). Open: the version
   from the ELF (ww_firmware_info's summary is not in the ELF as data), the known-ACTIVE digest shortcut
   unused by `stage`, measuring on the B135 (erase stall, swap time).
+- 🚧 **NET-3 ww-dfu-bulk** — the plan in one stream, for links where a round trip costs seconds (LoRa, LTE-M,
+  CAN): `ww_dfu`'s `StageBulk` (scenario `2C-APP-BULK`) and the `Stage::event` stream. Device: `ChunkyNode`
+  serves `begin_bulk` and the `plan` segments on the same session as `Stage`; `chunky::StepStream` frames the
+  body into steps for the engine (one step buffered, `buf_len` = a chunk of scratch + 13 + a chunk), refused
+  from its head when it breaks the plan. Acknowledged at the end, on a gap (once) and every `ack_every` bytes;
+  a failure ends the session and is answered by every later segment and by `finish`; the same header resumes at
+  the step in flight (`resume_byte`); `begin` and `begin_bulk` take a session over from each other at a step
+  boundary. `next_event` gives up to `EVENTS_MAX` (4) events: Hashing, Applying, Verifying (progress of a kind
+  replaces the last), Finished, Failed. Tested on the STM32H725IG layout: odd segment sizes, resume mid-WRITE,
+  each refusal, a lying body length, a lossy link with swapped segments and drops, a power cut at every flash
+  operation, hostile streams and bulk calls (`fuzz.rs`). Open: the host side in `chunky_ww_host`, the
+  `1L-UPD-BULK` transcript.
 
 ## PROTO — shared protocol spec
 

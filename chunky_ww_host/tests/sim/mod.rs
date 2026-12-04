@@ -186,7 +186,7 @@ async fn device_thread(
             state,
         });
         let word: &'static mut [u8] = Box::leak(vec![0u8; 32].into_boxed_slice());
-        let buf: &'static mut [u8] = Box::leak(vec![0u8; 2 * STM32H725IG.chunk as usize].into_boxed_slice());
+        let buf: &'static mut [u8] = Box::leak(vec![0u8; chunky_ww::buf_len(&STM32H725IG)].into_boxed_slice());
         let node = device.node(limits, word, buf).expect("a node");
         let app = App {
             device,
