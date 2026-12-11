@@ -5,6 +5,10 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- wire_weaver 8b68a56 and ww_base d9ba1fe: a common error is a `CommonReply` (its typed detail printed by its doc line) in `Stopped`, `UpdateError` and `ww chunky` messages (STD-138, CLT-93).
+
 ### Added
 
 - `chunky_ww` serves `StageBulk`: the plan body as one stream, acknowledged at the end, on a gap or periodically (NET-3).

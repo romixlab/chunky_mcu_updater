@@ -7,7 +7,7 @@ use std::time::Duration;
 use chunky_server::Plan;
 use chunky_server::planner::PlanStep;
 use wire_weaver::prelude::MaxLen;
-use wire_weaver_client::ww_error::CommonErrorOwned;
+use wire_weaver_client::CommonReply;
 use wire_weaver_client::{CallError, Error as ClientError, PendingCall};
 use ww_dfu::Error;
 use ww_si::Index;
@@ -108,7 +108,7 @@ pub(crate) enum Stopped {
     /// The node refused for good.
     Device(Error),
     /// The node, or a hub in front of it, refused with a common error.
-    Common(CommonErrorOwned),
+    Common(CommonReply),
     /// Lost replies, more than the host retries.
     Lost(u32),
     /// The link failed.

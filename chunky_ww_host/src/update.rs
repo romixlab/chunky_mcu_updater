@@ -16,7 +16,7 @@ use chunky_server::{
     build_image, plan,
 };
 use wire_weaver::prelude::MaxLen;
-use wire_weaver_client::ww_error::CommonErrorOwned;
+use wire_weaver_client::CommonReply;
 use wire_weaver_client::{CallError, DynClient, Error as ClientError};
 use ww_dfu::{
     BootState, BootTarget, ChunkState, Error, LastResult, MAX_CHUNKS_PAGE, NodeInfoOwned, Profile, Seal, Slot,
@@ -48,12 +48,12 @@ pub enum UpdateError {
         error: Error,
     },
     /// The device, or a hub in front of it, refused a call with a common error (`InUse`, `Busy`, ..).
-    #[error("the device refused {call}: {error:?}")]
+    #[error("the device refused {call}: {error}")]
     Common {
         /// What was called.
         call: &'static str,
         /// What the device or the hub answered.
-        error: CommonErrorOwned,
+        error: CommonReply,
     },
     /// The device does not receive updates in its app: its updater is something else (a boot ROM).
     #[error(
