@@ -1333,8 +1333,8 @@ dependencies = [
 
 [[package]]
 name = "exact_units"
-version = "0.1.1"
-source = "git+https://github.com/romixlab/exact_units#cf60c926ebec7c6c5358a04e8da05a19546667f5"
+version = "0.1.2"
+source = "git+https://github.com/romixlab/exact_units#a0ffe7d9c6bfa93f895b0938c6b99d7adf987720"
 dependencies = [
  "libm",
  "serde",
@@ -3745,7 +3745,7 @@ dependencies = [
 [[package]]
 name = "ww_dfu"
 version = "0.2.0"
-source = "git+https://github.com/vhrdtech/ww_stdlib?branch=s%2F15dec2026-ww-on-09#86c3640d9223729746ba05633f7590a1c4180a21"
+source = "git+https://github.com/vhrdtech/ww_stdlib#86c3640d9223729746ba05633f7590a1c4180a21"
 dependencies = [
  "ww_api",
  "ww_si",
