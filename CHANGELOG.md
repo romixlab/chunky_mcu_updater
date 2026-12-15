@@ -5,6 +5,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.11.13] - 2026-12-15
+
 ### Changed
 
 - wire_weaver 0.9.1 (01cea17), ww_base 1878b84 and ww_dfu 0.2 of ww_stdlib 0.9.
