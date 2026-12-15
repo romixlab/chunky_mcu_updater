@@ -574,7 +574,7 @@ impl Node {
             .in_flight
             .map_or(limits.in_flight.get(), |n| n.min(limits.in_flight.get()))
             .max(1);
-        let max_piece = (limits.max_piece.get() as usize).clamp(1, ww_dfu::MAX_PIECE_LEN);
+        let max_piece = usize::from(limits.max_piece.get()).clamp(1, usize::from(ww_dfu::MAX_PIECE_LEN.get()));
         let max_replans = options.max_replans.unwrap_or(3);
         let max_lost = options.max_lost.unwrap_or(8);
         let mut counts = Counts::default();

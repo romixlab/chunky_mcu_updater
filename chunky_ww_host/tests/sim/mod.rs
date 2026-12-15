@@ -392,7 +392,7 @@ impl App {
         &mut self,
         _cx: &mut Context<'_, impl BlockingEventOut>,
         target: Target,
-        header: MaxLen<RefVec<'_, u8>, { ww_dfu::MAX_HEADER_LEN }>,
+        header: MaxLen<RefVec<'_, u8>, { ww_dfu::MAX_HEADER_LEN.get() as usize }>,
     ) -> RpcResult<Result<Session, wire_weaver::Error<'_, Error>>> {
         self.dirty_dfu();
         Ready(self.node.begin(target, &bytes(&header)).map_err(Into::into))
@@ -431,7 +431,7 @@ impl App {
         dst: Index<Chunk, u16>,
         hash: [u8; 8],
         offset: Index<Byte, u32>,
-        data: MaxLen<RefVec<'_, u8>, { ww_dfu::MAX_PIECE_LEN }>,
+        data: MaxLen<RefVec<'_, u8>, { ww_dfu::MAX_PIECE_LEN.get() as usize }>,
     ) -> RpcResult<Result<(), wire_weaver::Error<'_, Error>>> {
         self.step(index.get());
         Ready(
@@ -482,7 +482,7 @@ impl App {
         &mut self,
         _cx: &mut Context<'_, impl BlockingEventOut>,
         target: Target,
-        header: MaxLen<RefVec<'_, u8>, { ww_dfu::MAX_HEADER_LEN }>,
+        header: MaxLen<RefVec<'_, u8>, { ww_dfu::MAX_HEADER_LEN.get() as usize }>,
         total_len: Bytes<u32>,
         ack_every: AckEvery,
     ) -> RpcResult<Result<Session, wire_weaver::Error<'_, Error>>> {

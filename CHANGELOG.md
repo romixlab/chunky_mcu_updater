@@ -7,7 +7,12 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- wire_weaver 0.9.1 (01cea17), ww_base 1878b84 and ww_dfu 0.2 of ww_stdlib 0.9.
 - wire_weaver 8b68a56 and ww_base d9ba1fe: a common error is a `CommonReply` (its typed detail printed by its doc line) in `Stopped`, `UpdateError` and `ww chunky` messages (STD-138, CLT-93).
+
+### Fixed
+
+- `chunky_ww` and `chunky_ww_host` take ww_dfu 0.2's limits, now `Bytes<u16>`, with `.get()`.
 
 ### Added
 

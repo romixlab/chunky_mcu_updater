@@ -47,7 +47,7 @@ pub(crate) async fn push_bulk(
     let all = body.len() as u64;
     let header = MaxLen::new(header.to_vec()).map_err(|_| Stopped::Device(Error::BadHeader))?;
     let total = u32::try_from(body.len()).map_err(|_| Stopped::Device(Error::OutOfRange))?;
-    let max_piece = max_piece.clamp(1, ww_dfu::MAX_PIECE_LEN);
+    let max_piece = max_piece.clamp(1, usize::from(ww_dfu::MAX_PIECE_LEN.get()));
     let mut lost = 0;
     loop {
         let session = begin(bulk, stage, &header, total, timeouts, &mut lost, max_lost).await?;
@@ -79,7 +79,7 @@ pub(crate) async fn push_bulk(
 async fn begin(
     bulk: &StageBulk,
     stage: &Stage,
-    header: &MaxLen<Vec<u8>, { ww_dfu::MAX_HEADER_LEN }>,
+    header: &MaxLen<Vec<u8>, { ww_dfu::MAX_HEADER_LEN.get() as usize }>,
     total: u32,
     timeouts: &Timeouts,
     lost: &mut u32,

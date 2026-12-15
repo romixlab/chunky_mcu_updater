@@ -252,13 +252,13 @@ where
             return Err(ConfigError::Buffer);
         }
         let limits = config.limits;
-        if limits.max_piece == 0 || limits.max_piece as usize > MAX_PIECE_LEN.min(chunk) {
+        if limits.max_piece == 0 || limits.max_piece as usize > usize::from(MAX_PIECE_LEN.get()).min(chunk) {
             return Err(ConfigError::MaxPiece);
         }
         if limits.in_flight == 0 || limits.in_flight as usize > RESEND_WINDOW {
             return Err(ConfigError::InFlight);
         }
-        if config.product.len() > MAX_PRODUCT_LEN {
+        if config.product.len() > usize::from(MAX_PRODUCT_LEN.get()) {
             return Err(ConfigError::Product);
         }
         let (scratch, step) = buf.split_at_mut(chunk);
