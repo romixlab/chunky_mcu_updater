@@ -82,11 +82,10 @@ lint-bench-fw:
     cd bench/fw && cargo clippy -q --release -p bench_app --features image-a -- -D warnings
     cd bench/fw && cargo clippy -q --release -p bench_app --features image-b -- -D warnings
 
-# With tpm on PATH: tpm install (kept-releases stack, one copy on PATH); otherwise: cargo install
 # Build `chunky` and `ww-chunky` (the plugin `ww dfu flash` runs) with the deploy profile and install them on this PC
 install:
     cargo build --profile deploy --locked -p chunky_cli -p ww_chunky
-    if command -v tpm >/dev/null; then tpm install target/deploy/chunky; tpm install target/deploy/ww-chunky; else cargo install --locked --path chunky_cli; cargo install --locked --path ww_chunky; fi
+    cargo install --locked --path chunky_cli; cargo install --locked --path ww_chunky
 
 # The wire_weaver crates come from GitHub, each from its own repository: move every pin in Cargo.lock to its main (commit the lock)
 deps-pull:
