@@ -20,7 +20,7 @@ IDs per area (`GEO`, `MAN`, `PLAN`, `APPLY`, `ECC`, `SEC`, `SIM`, `SRV`, `BOOT`,
 - Read the relevant area before starting. A "new" bug or idea is often already recorded.
 - Name IDs with a short slug when talking to the user: `SEC-2 version-floor`, never a bare `SEC-2`. Commit
   messages, CHANGELOG and code `TODO`s keep the bare ID.
-- Update it in the same commit as the code. New ids: `tpm work claim AREA` prints the next free one. Never
+- Update it in the same commit as the code. New ids: `perch id AREA` prints the next free one. Never
   renumber or reuse IDs.
 - Don't track status anywhere else. Code `TODO`s that matter reference an ID: `// TODO(BOOT-2): ...`.
 
@@ -29,7 +29,8 @@ IDs per area (`GEO`, `MAN`, `PLAN`, `APPLY`, `ECC`, `SEC`, `SIM`, `SRV`, `BOOT`,
 - Every change a user would notice gets an entry under `## [Unreleased]` in the same commit: `### Added`,
   `### Changed`, `### Fixed`, `### Removed`, with the feature ID in parentheses.
 - Wire format changes (manifest, plan, descriptor) are always recorded, with the format number.
-- Session commits never bump the version and are never pushed; `tpm land` turns `[Unreleased]` into a version
+- Session commits never bump the version; a session pushes only its own `s/` branch, once, when ready.
+  `perch release --patch|--minor|X.Y.Z`, its own step, turns `[Unreleased]` into a version
   section, bumps `[workspace.package] version` and tags it. Every version gets its own section.
 
 ## SECURITY.md is the security design
@@ -145,4 +146,4 @@ port. The first board is a Nucleo G0B1RE (`wire_weaver/examples/nucleo_g0b1re`).
 ## Commits
 
 Small commits on the session branch, imperative subject, the feature ID where one applies. Never push to
-`upstream`; our branches land through `tpm land`.
+`upstream`; a session pushes its own branch and says `herd ready`, and the driver lands it.
