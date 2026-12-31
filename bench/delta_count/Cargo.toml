@@ -1,0 +1,14 @@
+[package]
+name = "bench_delta_count"
+description = "Builds pairs of firmware commits and counts the flash pages and chunks that a delta update has to write"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "delta-count"
+path = "src/main.rs"
+
+[dependencies]
+object.workspace = true

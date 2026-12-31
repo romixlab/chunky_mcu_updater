@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["chunky", "chunky_format", "chunky_swap", "chunky_bank", "chunky_ww", "chunky_server", "chunky_sim", "embassy_torn", "chunky_cli", "chunky_ww_cli", "ww_chunky", "chunky_ww_host", "chunky_ww_host/tests/api", "bench/bench_layout", "bench/fw_image"]
+members = ["chunky", "chunky_format", "chunky_swap", "chunky_bank", "chunky_ww", "chunky_server", "chunky_sim", "embassy_torn", "chunky_cli", "chunky_ww_cli", "ww_chunky", "chunky_ww_host", "chunky_ww_host/tests/api", "bench/bench_layout", "bench/fw_image", "bench/delta_count"]
 
 [workspace.package]
 version = "0.11.13"
@@ -24,6 +24,7 @@ embassy-boot = "0.7.0"
 sha2 = { version = "0.10", default-features = false }
 ed25519-dalek = { version = "2", default-features = false }
 proptest = "1"
+object = { version = "0.37", default-features = false, features = ["read_core", "elf", "std"] }
 
 # just install / just deploy: release plus incremental compilation, so a one-file change recompiles that crate only
 [profile.deploy]

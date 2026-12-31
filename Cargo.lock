@@ -134,6 +134,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
+name = "bench_delta_count"
+version = "0.11.13"
+dependencies = [
+ "object 0.37.3",
+]
+
+[[package]]
 name = "bench_fw_image"
 version = "0.11.13"
 dependencies = [
