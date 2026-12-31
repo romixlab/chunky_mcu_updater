@@ -1,0 +1,25 @@
+# cannify_micro_template, origin/next at dc23a30 (31 Dec 2026). `from` is the parent of `to`.
+# code: firmware sources, same lock file
+code 3945902 8b0b845
+code 8b0b845 0e0aa9d
+code 0e0aa9d 1586cc8
+code 1586cc8 6556d5e
+code a3e2bff 7144935
+code 92c9580 fbb4334
+code f079698 15ccb56
+# both: sources and lock file
+both 4b42251 1f1fac6
+both 1f1fac6 85af5a3
+both 183a25b 3945902
+both 8918f60 92c9580
+both 0b958c2 aa7af25
+# deps: lock file only
+deps ac1aeca 1bdd93c
+deps 83315b1 a04d946
+deps 15ccb56 c1a9b5e
+deps 15bbb02 53550aa
+# info: same sources; a release commit, and one commit built twice an hour apart
+info d91703e 15bbb02
+info 14d1d9e dc23a30
+info 53550aa 53550aa+3600
+info 7144935 7144935+3600

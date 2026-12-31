@@ -12,4 +12,4 @@ path = "src/main.rs"
 
 [dependencies]
 bench_layout.workspace = true
-object = { version = "0.37", default-features = false, features = ["read_core", "elf", "std"] }
+object.workspace = true
