@@ -5,6 +5,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.12.0] - 2027-01-01
+
 ### Added
 
 - One image slot updated in place: `chunky::in_place` boots a verified slot or stays in the updater (BOOT-6).
