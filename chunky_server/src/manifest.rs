@@ -86,7 +86,8 @@ impl Manifest {
         }
     }
 
-    /// The manifest of a device running `active` (a full ACTIVE image) with an empty DFU, sealed as `scheme`.
+    /// The manifest of a device running `active` (a full ACTIVE image) with an empty DFU, sealed as `scheme`. In
+    /// place the DFU half is the same slot again.
     pub fn of_running_image(geometry: &FlashGeometry, scheme: Scheme, active: &[u8]) -> Self {
         let chunks = geometry.chunks() as usize;
         let mut states: Vec<_> = active
@@ -95,10 +96,15 @@ impl Manifest {
             .map(ChunkState::of)
             .collect();
         states.resize(chunks, ChunkState::Blank);
+        let dfu = if geometry.in_place() {
+            states.clone()
+        } else {
+            vec![ChunkState::Blank; chunks]
+        };
         Self {
             header: manifest_header(geometry, scheme),
             active: states,
-            dfu: vec![ChunkState::Blank; chunks],
+            dfu,
         }
     }
 

@@ -21,7 +21,7 @@ someone who can already talk to the device (they can always refuse to send an up
 | Party | Trusted for | Not trusted for |
 |---|---|---|
 | Release signer (holds the Ed25519 private key) | What is firmware for a product, its version and security counter | — |
-| Bootloader (write-protected flash, holds the public key) | Every boot decision; the only writer of ACTIVE and FLOOR | Talking to anyone: it has no transport |
+| Bootloader (write-protected flash, holds the public key) | Every boot decision; the only writer of ACTIVE and FLOOR | Talking to anyone: it has no transport (in place it is the updater and has one, see "One slot, in place") |
 | Application (the running, verified image) | Receiving a plan, writing DFU, asking for a swap, confirming itself | Deciding what is bootable: the bootloader checks again |
 | Server / planner | Nothing. It holds no key | Plans, manifests it relays, blobs |
 | Transport (WireWeaver over RTT, USB, radio, a modem) | Nothing | Everything it carries |
@@ -102,6 +102,30 @@ bit is programmed". What is particular to it:
 - **What the simulator assumes**: a power cut during option byte programming leaves the old or the new bit,
   nothing else. To be confirmed on hardware (HW-2).
 
+## One slot, in place
+
+With one slot (`chunky::in_place`, BOOT-6) the updater writes over the image it replaces. Some lines above move:
+
+- **Point 3 of "What is protected" is weaker.** There is no trial boot and no revert. After a cut or a bad plan the
+  device runs a verified release or waits in the updater for the next plan; it never jumps to a slot that does not
+  verify. A release that verifies and does not work stays until the next update, so the updater must be reachable
+  without the application.
+- **The bootloader has a transport**, when it is the updater itself: code that parses input from outside then runs
+  with the bootloader's rights. The plan rules and the WireWeaver input path hold there unchanged. With a golden image
+  as the updater the bootloader stays free of it. The updater never erases its own pages and never writes option bytes;
+  its handles end where the slot and STATE end.
+- **Two rules are stricter.** A COPY is refused (`CopyInPlace`), and a chunk is programmed only in a block that this
+  plan erased (`NotErased`), so every block can be done again from its ERASE.
+- **The progress record** in STATE only says where to go on. It is not trusted: a flag counts when its check over
+  header, block and counts holds and the counts fit the header, and whatever it says, the whole image is verified at
+  the end and on every boot. The check is a hash without a key, so it stops torn and rotten flash, not somebody who can
+  write STATE; the worst they reach is an update that fails once and starts over.
+- **The floor.** A layout with a FLOOR partition keeps the rules below, and a verified image raises the floor at the
+  next boot, because valid is confirmed. A layout without one (`Profile::InPlace`, the STM32G0B1CE preset) has no
+  stored floor: once the first ERASE ran and the device reset, any image that the seal accepts is installed, an older
+  signed release too. Until that reset the node still holds plans to the counter of the image that was there. Such
+  a layout does not protect against rollback.
+
 ## The version floor
 
 A partition of its own (FLOOR) holds a unary counter: the floor is the number of write units at its start that
@@ -124,6 +148,7 @@ have been written to zero (`chunky/src/floor.rs`). It only goes up, one write un
 | STATE | swap progress, revert | "staged", "confirmed" (on the trial image only) and "withdrawn" (a staged image before the switch starts), through `SwapUpdater` or `BankUpdater` | never |
 | FLOOR | raise | read | never |
 | ACTIVE | swap and revert | read; it is handed over as `ReadOnly`, a type without a write | read (COPY sources) |
+| ACTIVE and STATE in place | the updater: the apply engine and the progress record | not used by chunky; protect them from the application where the part can | ERASE, WRITE on ACTIVE; never STATE |
 | DFU, image part | swap and revert | the apply engine | ERASE, COPY, WRITE |
 | DFU, spare page (swap backend) | swap | never (the handle is cut short) | never |
 | SWAP_BANK option bit (bank backend) | switch and revert | never | never |
@@ -186,7 +211,8 @@ the plan rules, and what it does not change:
   resent piece only when its bytes are the ones in the chunk (or in DFU). No resend makes a flash operation.
   Anything else under an old index is `StepMismatch`, a later index `OutOfOrder` with the step expected.
 - **Sessions.** One at a time, in RAM. The same header byte for byte resumes it; any other header while it is
-  open is `Busy`. A reset ends it, and the flash stays the only progress record.
+  open is `Busy`. A reset ends it, and the flash stays the only progress record. In place the progress record brings it
+  back at an ERASE.
 - **The floor.** `begin` checks the image against `max(floor, counter of the running image)` once the running
   image is confirmed, so a host cannot use the time between a confirm and the next reset, when the bootloader
   has not yet raised the floor, to stage an older release through this node (the bootloader side of that window
@@ -210,7 +236,8 @@ back below the floor, cannot install another product's firmware. Can withhold up
 
 **Bad luck: power loss, a flaky link, bit rot, a broken image.** The simulator cuts power at every flash
 operation of a whole update on every family model and checks that the device then boots a verified release
-(`chunky_sim/tests/sweep.rs`). A release that does not confirm is reverted after one trial boot. ACTIVE that
+(`chunky_sim/tests/sweep.rs`); in place that it does or waits in the updater, and that the next plan completes
+(`chunky_sim/tests/in_place.rs`). A release that does not confirm is reverted after one trial boot. ACTIVE that
 stops verifying after it was confirmed ends in recovery (no jump), not in a boot loop; falling back to the
 previous image is BOOT-4.
 

@@ -53,11 +53,23 @@
 //!   (first bank) or FLOOR (second bank). The config region sits before STATE in the first bank; the same span of
 //!   the second bank stays free. Offsets are as mapped with the swap bit clear.
 //! - **RP boot ROM**: like swap, with two slots of the same size and one erase unit of STATE.
-//! - **In place with a golden image** (BOOT-6, backend to come): bootloader, GOLDEN, STATE, FLOOR, ACTIVE. There
-//!   is no DFU, so [`Layout::geometry`] refuses it until the backend exists.
+//! - **In place** (BOOT-6): bootloader, ACTIVE, STATE (the progress record), then the factory slot, spare flash and
+//!   the config region. The bootloader is the updater. There is no DFU and no FLOOR.
+//! - **In place with a golden image** (BOOT-6): bootloader, GOLDEN, STATE, FLOOR, ACTIVE. The golden image is the
+//!   updater.
 //! - **Factory slot** (BOOT-7, backend to come): one more image-sized region with any profile.
+//!
+//! # Where code may lie on an STM32G0B1
+//!
+//! ES0548 Rev 4 section 2.2.10, "Prefetch failure when branching across flash memory banks", has no workaround:
+//! code that runs with the prefetch on must not be in both flash banks. The bootloader is in the first bank, so
+//! all code of the image has to be there too. A profile with two slots gets an ACTIVE that ends at the bank
+//! border. In place the slot may go on behind it, where only constants may lie: [`Layout::code_end`] is the
+//! limit for the linker, and `chunky_server` refuses an ELF with code beyond it. With hardware bank swap every
+//! image runs inside one bank.
 
 use crate::geometry::{self, BackendKind, EraseRun, Family, FlashGeometry, GeometryError, Region};
+use crate::progress::record_len;
 
 const KB: u32 = 1024;
 const MB: u32 = 1024 * KB;
@@ -521,6 +533,8 @@ pub enum Profile {
     BankSwap,
     /// RP235x boot ROM A/B partitions with try-before-you-buy (BOOT-3).
     RpBootrom,
+    /// One image slot, updated in place by the bootloader, which has a transport of its own (BOOT-6). No FLOOR.
+    InPlace,
     /// One image slot, updated in place by a small golden recovery image at its own address (BOOT-6).
     InPlaceGolden {
         /// Size of the golden image's region in bytes.
@@ -586,6 +600,9 @@ pub enum LayoutError {
     ImageDoesNotFit,
     /// The image fits, but not the factory slot as well.
     FactoryDoesNotFit,
+    /// Code would lie in both flash banks of a part that cannot run it with the prefetch on (STM32G0B1, ES0548
+    /// section 2.2.10).
+    CodeAcrossBanks,
     /// The computed layout breaks a geometry rule.
     Geometry(GeometryError),
 }
@@ -621,9 +638,9 @@ pub struct Layout {
     pub bootloader: Region,
     /// The golden recovery image (in-place profile).
     pub golden: Option<Region>,
-    /// Boot state of the backend.
+    /// Boot state of the backend; in place the progress record.
     pub state: Region,
-    /// Version floor counter.
+    /// Version floor counter; empty with [`Profile::InPlace`].
     pub floor: Region,
     /// The running image.
     pub active: Region,
@@ -635,12 +652,17 @@ pub struct Layout {
     pub config: Option<Region>,
     /// Bytes of flash nothing is assigned to (of the first bank, with bank swap).
     pub spare: u32,
+    /// Where the image's code must end: the end of ACTIVE, or the bank border before it. Constants may go on to
+    /// the end of ACTIVE.
+    pub code_end: u32,
 }
 
 /// What the line's rules say about one part.
 struct Rules {
     erase: u32,
     bank: Option<BankSpan>,
+    /// Border between two flash banks that code must not cross.
+    code_border: Option<u32>,
 }
 
 const fn rules(part: &Chip) -> Result<Rules, LayoutError> {
@@ -695,7 +717,17 @@ const fn rules(part: &Chip) -> Result<Rules, LayoutError> {
     } else {
         None
     };
-    Ok(Rules { erase, bank })
+    // The 512 KB parts have two banks in either bank mode, the smaller ones only in dual-bank mode.
+    let code_border = match part.line {
+        Line::G0B1 if flash > 256 * KB => Some(256 * KB),
+        Line::G0B1 if dual => Some(flash / 2),
+        _ => None,
+    };
+    Ok(Rules {
+        erase,
+        bank,
+        code_border,
+    })
 }
 
 /// Erase units of STATE for an image of `blocks` units.
@@ -703,7 +735,8 @@ const fn state_blocks(profile: Profile, blocks: u32, erase: u32, write: u32) -> 
     match profile {
         // embassy-boot: a magic word, a validity word and 4 progress words per page.
         Profile::Swap => ((2 + 4 * blocks as u64) * write as u64).div_ceil(erase as u64),
-        _ => 1,
+        Profile::InPlace | Profile::InPlaceGolden { .. } => record_len(blocks, write).div_ceil(erase as u64),
+        Profile::BankSwap | Profile::RpBootrom => 1,
     }
 }
 
@@ -714,8 +747,8 @@ const fn image_blocks(profile: Profile, factory: bool, blocks: u32, erase: u32, 
         // DFU is one erase unit longer than ACTIVE: the swap needs the room.
         Profile::Swap => 2 * n + 1,
         Profile::RpBootrom => 2 * n,
-        // Per bank: the other slot is the other bank.
-        Profile::BankSwap | Profile::InPlaceGolden { .. } => n,
+        // Per bank: the other slot is the other bank. In place there is no other slot.
+        Profile::BankSwap | Profile::InPlace | Profile::InPlaceGolden { .. } => n,
     };
     let state = match profile {
         // STATE and FLOOR share the last unit of the two banks: counted with the fixed part.
@@ -731,14 +764,33 @@ struct Room {
     erase: u32,
     write: u32,
     total: u64,
-    /// Units that do not grow with the image: bootloader, golden, config, and FLOOR (bank swap: the unit STATE
-    /// and FLOOR share across the two banks).
+    /// Units that do not grow with the image: bootloader, golden, config, and FLOOR where the profile has one
+    /// (bank swap: the unit STATE and FLOOR share across the two banks).
     fixed: u64,
+    /// Units before the border that code must not cross.
+    code_border: Option<u64>,
 }
 
 impl Room {
     const fn fits(&self, blocks: u32, factory: bool) -> bool {
         blocks > 0 && self.fixed + image_blocks(self.profile, factory, blocks, self.erase, self.write) <= self.total
+    }
+
+    /// True when the code of an image of `blocks` units can stay on the bootloader's side of the border. `before`
+    /// is the bootloader and the golden image, in units.
+    const fn code_fits(&self, blocks: u32, before: u64) -> bool {
+        let Some(border) = self.code_border else {
+            return true;
+        };
+        let state = state_blocks(self.profile, blocks, self.erase, self.write);
+        match self.profile {
+            // Runs inside one bank, whichever is mapped first.
+            Profile::BankSwap => true,
+            Profile::Swap | Profile::RpBootrom => before + state + 1 + blocks as u64 <= border,
+            // Constants may go on behind the border: the slot only has to start before it.
+            Profile::InPlace => before < border,
+            Profile::InPlaceGolden { .. } => before + state + 1 < border,
+        }
     }
 }
 
@@ -764,7 +816,11 @@ pub const fn layout_for(selected: Option<Series>, part: &Chip, board: &Board) ->
     {
         return Err(LayoutError::OtherSeries);
     }
-    let Rules { erase, bank } = match rules(part) {
+    let Rules {
+        erase,
+        bank,
+        code_border,
+    } = match rules(part) {
         Ok(rules) => rules,
         Err(e) => return Err(e),
     };
@@ -791,7 +847,7 @@ pub const fn layout_for(selected: Option<Series>, part: &Chip, board: &Board) ->
                 None => return Err(LayoutError::BankSwapOnSingleBank),
             }
         }
-        Profile::Swap | Profile::RpBootrom | Profile::InPlaceGolden { .. } => {
+        Profile::Swap | Profile::RpBootrom | Profile::InPlace | Profile::InPlaceGolden { .. } => {
             if matches!(profile, Profile::RpBootrom) && !matches!(facts.series, Series::Rp235x) {
                 return Err(LayoutError::RpBootromOffRp);
             }
@@ -821,13 +877,19 @@ pub const fn layout_for(selected: Option<Series>, part: &Chip, board: &Board) ->
 
     // From here on in erase units.
     let total = (area / erase) as u64;
-    let fixed = (board.bootloader / erase) as u64 + (golden / erase) as u64 + (board.config / erase) as u64 + 1;
+    let before = (board.bootloader / erase) as u64 + (golden / erase) as u64;
+    let floor_blocks = if matches!(profile, Profile::InPlace) { 0 } else { 1 };
+    let fixed = before + (board.config / erase) as u64 + floor_blocks;
     let room = Room {
         profile,
         erase,
         write,
         total,
         fixed,
+        code_border: match code_border {
+            Some(border) => Some((border / erase) as u64),
+            None => None,
+        },
     };
     let blocks = match board.image {
         ImageSize::Exact(len) => {
@@ -839,7 +901,7 @@ pub const fn layout_for(selected: Option<Series>, part: &Chip, board: &Board) ->
         ImageSize::Max => {
             // STATE grows with the image, so walk down from the most the slots alone would allow.
             let mut blocks = total as u32;
-            while blocks > 1 && !room.fits(blocks, board.factory) {
+            while blocks > 1 && !(room.fits(blocks, board.factory) && room.code_fits(blocks, before)) {
                 blocks -= 1;
             }
             blocks
@@ -851,6 +913,9 @@ pub const fn layout_for(selected: Option<Series>, part: &Chip, board: &Board) ->
         } else {
             LayoutError::ImageDoesNotFit
         });
+    }
+    if !room.code_fits(blocks, before) {
+        return Err(LayoutError::CodeAcrossBanks);
     }
 
     let image = blocks * erase;
@@ -869,6 +934,21 @@ pub const fn layout_for(selected: Option<Series>, part: &Chip, board: &Board) ->
                 active,
                 Some(region(pitch + active.offset, image)),
                 optional(active.offset + image, factory),
+            )
+        }
+        Profile::InPlace => {
+            let active = region(board.bootloader, image);
+            let state = region(
+                active.offset + image,
+                state_blocks(profile, blocks, erase, write) as u32 * erase,
+            );
+            (
+                None,
+                state,
+                region(0, 0),
+                active,
+                None,
+                optional(state.offset + state.len, factory),
             )
         }
         Profile::Swap | Profile::RpBootrom | Profile::InPlaceGolden { .. } => {
@@ -898,6 +978,11 @@ pub const fn layout_for(selected: Option<Series>, part: &Chip, board: &Board) ->
         (Profile::BankSwap, Some(config)) => Some(region(config.offset - erase, config.len)),
         _ => config,
     };
+    let end = active.offset + active.len;
+    let code_end = match code_border {
+        Some(border) if border < end => border,
+        _ => end,
+    };
     let layout = Layout {
         chip: *part,
         profile,
@@ -915,18 +1000,15 @@ pub const fn layout_for(selected: Option<Series>, part: &Chip, board: &Board) ->
         factory,
         config,
         spare,
+        code_end,
     };
-    if layout.dfu.is_some() {
-        let (first, second) = layout.runs();
-        let checked = match second {
-            Some(second) => layout.geometry().validate_on(&[first, second]),
-            None => layout.geometry().validate_on(&[first]),
-        };
-        if let Err(e) = checked {
-            return Err(LayoutError::Geometry(e));
-        }
-    } else if active.len / board.chunk > u16::MAX as u32 {
-        return Err(LayoutError::Geometry(GeometryError::TooManyChunks));
+    let (first, second) = layout.runs();
+    let checked = match second {
+        Some(second) => layout.geometry().validate_on(&[first, second]),
+        None => layout.geometry().validate_on(&[first]),
+    };
+    if let Err(e) = checked {
+        return Err(LayoutError::Geometry(e));
     }
     Ok(layout)
 }
@@ -975,16 +1057,18 @@ impl Layout {
 
     /// The geometry the device, the server and the boot backend work with.
     ///
-    /// The in-place profile has no DFU: until its backend exists (BOOT-6) this stops the build. The golden,
+    /// In place there is no DFU, and the geometry names ACTIVE as the slot an update is written to. The golden,
     /// factory and config regions are not part of the geometry or its id.
     pub const fn geometry(&self) -> FlashGeometry {
-        let Some(dfu) = self.dfu else {
-            panic!("chunky layout: the in-place profile has no DFU and no backend yet (BOOT-6): no FlashGeometry")
+        let dfu = match self.dfu {
+            Some(dfu) => dfu,
+            None => self.active,
         };
         FlashGeometry {
             family: self.facts.family,
             backend: match self.profile {
-                Profile::Swap | Profile::InPlaceGolden { .. } => BackendKind::Swap,
+                Profile::Swap => BackendKind::Swap,
+                Profile::InPlace | Profile::InPlaceGolden { .. } => BackendKind::InPlace,
                 Profile::BankSwap => BackendKind::Bank,
                 Profile::RpBootrom => BackendKind::RpBootrom,
             },
@@ -1037,6 +1121,9 @@ const fn fail(error: LayoutError) -> ! {
         LayoutError::FactoryDoesNotFit => {
             panic!("chunky layout: the factory image does not fit: the flash has no room for one more image slot")
         }
+        LayoutError::CodeAcrossBanks => panic!(
+            "chunky layout: code would lie in both flash banks, which fails with the prefetch on (ES0548 section 2.2.10)"
+        ),
         LayoutError::Geometry(e) => geometry::fail(e),
     }
 }

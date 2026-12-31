@@ -75,8 +75,10 @@ fn worked_examples() {
     // One bank or two, the swap layout of the G0B1RE is the same flash.
     let single = chips::STM32G0B1RE_LAYOUT;
     assert_eq!(single.state, region(24 * KB, 4 * KB));
-    assert_eq!(single.active, region(30 * KB, 240 * KB));
-    assert_eq!(single.dfu, Some(region(270 * KB, 242 * KB)));
+    // ACTIVE ends at the bank border (ES0548 section 2.2.10); it was 240 KB and crossed it.
+    assert_eq!(single.active, region(30 * KB, 226 * KB));
+    assert_eq!(single.dfu, Some(region(256 * KB, 228 * KB)));
+    assert_eq!((single.code_end, single.spare), (256 * KB, 28 * KB));
     let dual = Layout::checked(Chip::dual(Line::G0B1, 512 * KB), board(Profile::Swap, 24 * KB, 2 * KB));
     assert_eq!(dual.geometry(), single.geometry());
 
@@ -121,6 +123,18 @@ fn worked_examples() {
     assert_eq!(golden.golden, Some(region(20 * KB, 16 * KB)));
     assert_eq!(golden.active, region(38 * KB, 90 * KB));
     assert_eq!(golden.dfu, None);
+    assert_eq!(golden.geometry().backend, BackendKind::InPlace);
+    assert_eq!(golden.geometry().dfu, golden.active);
+
+    // The B129A: the bootloader is the updater, the record and the settings are behind the slot.
+    let b129 = chips::STM32G0B1CE_IN_PLACE_LAYOUT;
+    assert_eq!(b129.bootloader, region(0, 64 * KB));
+    assert_eq!(b129.active, region(0x1_0000, 438 * KB));
+    assert_eq!(b129.state, region(0x7_D800, 2 * KB));
+    assert_eq!(b129.config, Some(region(0x7_E000, 8 * KB)));
+    assert_eq!((b129.floor.len, b129.dfu, b129.golden, b129.spare), (0, None, None, 0));
+    assert_eq!(b129.code_end, 0x4_0000);
+    assert_eq!(chips::code_end(&chips::STM32G0B1CE_IN_PLACE), Some(0x4_0000));
 
     for (name, geometry) in chips::PRESETS {
         let (_, layout) = chips::LAYOUTS
@@ -259,10 +273,10 @@ fn each_region(layout: &Layout) -> Vec<(&'static str, Region)> {
     let mut regions = vec![
         ("bootloader", layout.bootloader),
         ("state", layout.state),
-        ("floor", layout.floor),
         ("active", layout.active),
     ];
     for (name, region) in [
+        ("floor", (layout.profile != Profile::InPlace).then_some(layout.floor)),
         ("golden", layout.golden),
         ("dfu", layout.dfu),
         ("factory", layout.factory),
@@ -340,9 +354,20 @@ fn check(layout: &Layout, part: &Chip, board: &Board, what: &str) {
             assert_eq!(layout.dfu.expect("two slots").len, layout.active.len, "{what}");
             assert_eq!(in_area + layout.spare, area, "{what}");
         }
-        Profile::InPlaceGolden { golden } => {
+        Profile::InPlace | Profile::InPlaceGolden { .. } => {
             assert_eq!(layout.dfu, None, "{what}");
-            assert_eq!(layout.golden.expect("a golden region").len, golden, "{what}");
+            let golden = match board.profile {
+                Profile::InPlaceGolden { golden } => Some(golden),
+                _ => None,
+            };
+            assert_eq!(layout.golden.map(|region| region.len), golden, "{what}");
+            assert_eq!(layout.floor.len == 0, golden.is_none(), "{what}");
+            // The 145-byte header and 8 bytes per block, in whole write units.
+            let entry = 8u32.next_multiple_of(layout.write);
+            assert!(
+                layout.state.len >= 145u32.next_multiple_of(layout.write) + layout.active.len / erase * entry,
+                "{what}: STATE cannot hold the progress record"
+            );
             assert_eq!(in_area + layout.spare, area, "{what}");
         }
         Profile::BankSwap => {
@@ -369,6 +394,20 @@ fn check(layout: &Layout, part: &Chip, board: &Board, what: &str) {
             }
         }
     }
+    // ES0548 section 2.2.10: on a G0B1 all code is in the bootloader's bank.
+    let border = match (part.line, layout.bank) {
+        (Line::G0B1, _) if part.flash == 512 * KB => 256 * KB,
+        (Line::G0B1, Some(bank)) => bank.len,
+        _ => part.flash,
+    };
+    assert_eq!(layout.code_end as u64, layout.active.end().min(border as u64), "{what}");
+    assert!(layout.active.offset < border, "{what}: no room for code");
+    if layout.dfu.is_some() {
+        assert!(
+            layout.active.end() <= border as u64,
+            "{what}: ACTIVE crosses the bank border"
+        );
+    }
     if board.profile != Profile::BankSwap {
         if let Some(config) = layout.config {
             assert_eq!(config.end(), part.flash as u64, "{what}: config is not at the end");
@@ -378,14 +417,12 @@ fn check(layout: &Layout, part: &Chip, board: &Board, what: &str) {
             "{what}: one stretch of flash is needed"
         );
     }
-    if layout.dfu.is_some() {
-        let geometry = layout.geometry();
-        assert_eq!(geometry.validate_on(&runs), Ok(()), "{what}");
-        assert_eq!(
-            (geometry.chunk, geometry.erase, geometry.write),
-            (board.chunk, erase, layout.write)
-        );
-    }
+    let geometry = layout.geometry();
+    assert_eq!(geometry.validate_on(&runs), Ok(()), "{what}");
+    assert_eq!(
+        (geometry.chunk, geometry.erase, geometry.write),
+        (board.chunk, erase, layout.write)
+    );
 }
 
 /// Every line, at sizes that exist and sizes that do not, in both bank modes, with every profile, with and
@@ -433,6 +470,7 @@ fn layout_matrix() {
                     Profile::Swap,
                     Profile::BankSwap,
                     Profile::RpBootrom,
+                    Profile::InPlace,
                     Profile::InPlaceGolden { golden: 2 * erase },
                 ];
                 for profile in profiles {
@@ -466,7 +504,9 @@ fn layout_matrix() {
                                         assert!(
                                             matches!(
                                                 exact(layout.active.len + erase).0,
-                                                Err(LayoutError::ImageDoesNotFit | LayoutError::FactoryDoesNotFit)
+                                                Err(LayoutError::ImageDoesNotFit
+                                                    | LayoutError::FactoryDoesNotFit
+                                                    | LayoutError::CodeAcrossBanks)
                                             ),
                                             "{what}: Max is not the most that fits"
                                         );
@@ -488,6 +528,8 @@ fn layout_matrix() {
                                                 Profile::Swap => 4,
                                                 Profile::RpBootrom => 3,
                                                 Profile::BankSwap => 1,
+                                                // No FLOOR: the unit counted for it below is STATE.
+                                                Profile::InPlace => 1,
                                                 Profile::InPlaceGolden { .. } => 4,
                                             };
                                             bootloader + config + erase + (slots + factory as u32) * erase
@@ -546,7 +588,7 @@ fn layout_matrix() {
 #[test]
 fn every_inconsistency_has_a_named_refusal() {
     let g0 = board(Profile::Swap, 16 * KB, 2 * KB);
-    let cases: [(&str, Chip, Board, LayoutError); 22] = [
+    let cases: [(&str, Chip, Board, LayoutError); 24] = [
         (
             "bank swap on a line with one bank",
             Chip::single(Line::G0, 128 * KB),
@@ -679,6 +721,21 @@ fn every_inconsistency_has_a_named_refusal() {
             LayoutError::FactoryDoesNotFit,
         ),
         (
+            "240 KB of ACTIVE across the bank border of a G0B1",
+            Chip::single(Line::G0B1, 512 * KB),
+            Board {
+                image: ImageSize::Exact(240 * KB),
+                ..board(Profile::Swap, 24 * KB, 2 * KB)
+            },
+            LayoutError::CodeAcrossBanks,
+        ),
+        (
+            "a slot that starts behind the bank border of a G0B1",
+            Chip::single(Line::G0B1, 512 * KB),
+            board(Profile::InPlace, 256 * KB, 2 * KB),
+            LayoutError::CodeAcrossBanks,
+        ),
+        (
             "a chunk that does not divide the page",
             Chip::single(Line::G0, 128 * KB),
             board(Profile::Swap, 16 * KB, 768),
@@ -694,7 +751,6 @@ fn every_inconsistency_has_a_named_refusal() {
     for (what, part, board, expected) in cases {
         assert_eq!(layout_for(None, &part, &board), Err(expected), "{what}");
     }
-    // In place there is no geometry to count the chunks, so the layout does.
     assert_eq!(
         layout_for(
             None,

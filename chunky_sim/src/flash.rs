@@ -41,7 +41,8 @@ pub enum Rule {
 }
 
 impl Rule {
-    fn ecc(self) -> bool {
+    /// True when a torn or damaged unit faults on read.
+    pub fn ecc(self) -> bool {
         matches!(self, Rule::EccOnceOrZero | Rule::EccOnce)
     }
 }

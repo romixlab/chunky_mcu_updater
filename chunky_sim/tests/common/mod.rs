@@ -99,11 +99,14 @@ impl World {
     pub fn device_on<M: FlashModel, B: Backend<M>>(&self) -> Device<M, B> {
         let device = Device::new(self.geometry, self.signer.trust(), PRODUCT);
         device.install(&self.old);
-        let leftovers = bytes(9, self.geometry.dfu.len as usize);
-        device
-            .flash
-            .borrow_mut()
-            .load(self.geometry.dfu.offset as usize, &leftovers);
+        // In place there is no DFU to have leftovers in.
+        if !self.geometry.in_place() {
+            let leftovers = bytes(9, self.geometry.dfu.len as usize);
+            device
+                .flash
+                .borrow_mut()
+                .load(self.geometry.dfu.offset as usize, &leftovers);
+        }
         device
     }
 

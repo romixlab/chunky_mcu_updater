@@ -1,8 +1,9 @@
 //! A whole simulated device: bootloader, application update client, and the flash under both. Each method is
 //! one thing the real device does; a test strings them together and cuts power in between.
 //!
-//! The device is generic over its boot backend: [`Swap`] (embassy-boot, the default) or [`Bank`] (hardware
-//! bank swap). Everything above the backend (manifest, plan, apply) is the same code for both.
+//! The device is generic over its boot backend: [`Swap`] (embassy-boot, the default), [`Bank`] (hardware bank
+//! swap) or [`InPlace`] (one slot, written by the updater). Everything above the backend (manifest, plan, apply) is
+//! the same code for all; in place "the application" of the methods here is the updater.
 
 use std::cell::RefCell;
 use std::fmt::Debug;
@@ -11,8 +12,10 @@ use std::marker::PhantomData;
 use chunky::descriptor::{ImageDescriptor, Trust};
 use chunky::floor::read_floor;
 use chunky::geometry::{BackendKind, FlashGeometry, Region};
+use chunky::in_place::{self, InPlaceUpdater};
 use chunky::manifest::{ManifestError, write_manifest};
 use chunky::plan::PLAN_HEADER_LEN;
+use chunky::progress::record_len;
 use chunky::{Applier, ApplyError, BootBackend, BootState, Part, ReadOnly};
 use chunky_bank::{BankMap, BankParts, BankSwitch, BankUpdater};
 use chunky_swap::{MAX_WRITE_SIZE, SwapUpdater};
@@ -57,6 +60,39 @@ pub struct Swap;
 /// The hardware bank swap backend (`chunky_bank`).
 #[derive(Clone, Copy, Debug)]
 pub struct Bank;
+
+/// One slot that the updater writes in place (`chunky::in_place`).
+#[derive(Clone, Copy, Debug)]
+pub struct InPlace;
+
+/// An in-place layout for model `M`: STATE with the progress record, then the slot of `blocks` erase units. No FLOOR.
+pub fn in_place_layout<M: FlashModel>(chunk: u32, blocks: u32) -> FlashGeometry {
+    let erase = M::ERASE_SIZE as u32;
+    let write = M::WRITE_SIZE as u32;
+    let state_len = record_len(blocks, write).div_ceil(erase as u64) as u32 * erase;
+    let slot = Region {
+        offset: state_len,
+        len: blocks * erase,
+    };
+    let geometry = FlashGeometry {
+        family: M::FAMILY,
+        backend: BackendKind::InPlace,
+        chunk,
+        erase,
+        write,
+        state: Region {
+            offset: 0,
+            len: state_len,
+        },
+        floor: Region { offset: 0, len: 0 },
+        active: slot,
+        dfu: slot,
+    };
+    geometry
+        .validate()
+        .unwrap_or_else(|e| panic!("in-place layout for {}: {e:?}", M::NAME));
+    geometry
+}
 
 /// A swap-backend layout for model `M`: STATE, FLOOR, ACTIVE of `blocks` erase units, DFU one unit longer.
 pub fn layout<M: FlashModel>(chunk: u32, blocks: u32) -> FlashGeometry {
@@ -243,6 +279,61 @@ impl<M: FlashModel> Backend<M> for Bank {
     }
 }
 
+impl<M: FlashModel> Backend<M> for InPlace {
+    type Outcome = in_place::BootOutcome;
+    type Fault = in_place::BootFault;
+    type UpdaterError = SimError;
+    type Updater<'a> = InPlaceUpdater<Part<'a, SimFlash<M>>>;
+
+    fn layout(chunk: u32, blocks: u32) -> FlashGeometry {
+        in_place_layout::<M>(chunk, blocks)
+    }
+
+    fn flash(geometry: &FlashGeometry) -> SimFlash<M> {
+        SimFlash::new(geometry.state.end().max(geometry.active.end()) as usize)
+    }
+
+    fn state_and_floor(device: &Device<M, Self>) -> (Region, Region) {
+        (device.geometry.state, device.geometry.floor)
+    }
+
+    fn boot(device: &Device<M, Self>) -> Result<Self::Outcome, Self::Fault> {
+        device.flash.borrow_mut().reset();
+        device.slot_check()
+    }
+
+    fn running(outcome: &Self::Outcome) -> Option<(ImageDescriptor, BootState)> {
+        match *outcome {
+            in_place::BootOutcome::Run { image } => Some((image, BootState::Confirmed)),
+            in_place::BootOutcome::Update { .. } => None,
+        }
+    }
+
+    /// The updater knows from the boot decision whether the slot is valid; here the decision is made again.
+    fn updater<'a>(device: &'a Device<M, Self>, _word: &'a mut [u8]) -> Self::Updater<'a> {
+        let valid = matches!(device.slot_check(), Ok(in_place::BootOutcome::Run { .. }));
+        InPlaceUpdater::new(device.part(device.geometry.state), valid)
+    }
+}
+
+impl<M: FlashModel> Device<M, InPlace> {
+    /// The bootloader's decision about the slot as it is now.
+    fn slot_check(&self) -> Result<in_place::BootOutcome, in_place::BootFault> {
+        let config = in_place::BootConfig {
+            geometry: &self.geometry,
+            trust: self.trust,
+            product_id: self.product_id,
+        };
+        let mut buf = vec![0; self.geometry.chunk as usize];
+        in_place::boot(
+            &config,
+            &mut ReadOnly::new(self.part(self.geometry.active)),
+            &mut self.part(self.geometry.floor),
+            &mut buf,
+        )
+    }
+}
+
 impl<M: FlashModel> Device<M, Bank> {
     /// Where the partitions are addressed right now.
     pub fn bank_map(&self) -> BankMap {
@@ -365,16 +456,17 @@ impl<M: FlashModel, B: Backend<M>> Device<M, B> {
     /// The application applies a plan as it arrives in one stream and, when the image verifies, marks it
     /// staged: steps are framed from their heads, as a receiver of a stream frames them.
     pub fn apply(&self, plan: &[u8]) -> Result<ImageDescriptor, ApplyError> {
-        let (header, mut rest) = plan
+        let (header, body) = plan
             .split_first_chunk::<PLAN_HEADER_LEN>()
             .ok_or(ApplyError::Incomplete)?;
         self.apply_with(header, |applier, step| {
+            // In place a plan may begin in the middle: the applier knows where.
+            let rest = body.get(applier.body_done() as usize..).unwrap_or_default();
             if rest.is_empty() {
                 return Ok(false);
             }
             let len = applier.step_len(rest)?.ok_or(ApplyError::Incomplete)?;
-            let (bytes, after) = rest.split_at_checked(len).ok_or(ApplyError::Incomplete)?;
-            rest = after;
+            let bytes = rest.get(..len).ok_or(ApplyError::Incomplete)?;
             step(applier, bytes)?;
             Ok(true)
         })
@@ -382,8 +474,7 @@ impl<M: FlashModel, B: Backend<M>> Device<M, B> {
 
     /// The application applies a plan delivered one step per message (each message one encoded step).
     pub fn apply_steps(&self, header: &[u8; PLAN_HEADER_LEN], steps: &[&[u8]]) -> Result<ImageDescriptor, ApplyError> {
-        let mut steps = steps.iter();
-        self.apply_with(header, |applier, step| match steps.next() {
+        self.apply_with(header, |applier, step| match steps.get(applier.steps_done() as usize) {
             Some(bytes) => step(applier, bytes).map(|()| true),
             None => Ok(false),
         })
@@ -423,9 +514,32 @@ impl<M: FlashModel, B: Backend<M>> Device<M, B> {
             floor,
             &mut backend,
         )?;
-        let mut step = |applier: &mut Applier<'_>, bytes: &[u8]| applier.step(bytes, &mut active, &mut dfu, &mut buf);
-        while next(&mut applier, &mut step)? {}
+        let mut step = |applier: &mut Applier<'_>, bytes: &[u8]| {
+            applier.keep_progress(&mut backend)?;
+            applier.step(bytes, &mut active, &mut dfu, &mut buf)?;
+            applier.keep_progress(&mut backend)
+        };
+        let ran = loop {
+            match next(&mut applier, &mut step) {
+                Ok(true) => {}
+                Ok(false) => break Ok(()),
+                Err(e) => break Err(e),
+            }
+        };
+        if let Err(e) = ran {
+            applier.step_refused(&e, &mut backend)?;
+            return Err(e);
+        }
         applier.finish(&mut dfu, &mut backend, &mut buf)
+    }
+
+    /// In place: where the updater would go on with the plan of `header`, as step index and body offset. `None` when
+    /// it has no record of it. Writes nothing.
+    pub fn resume_point(&self, header: &[u8; PLAN_HEADER_LEN]) -> Result<Option<(u32, u32)>, ApplyError> {
+        let mut word = [0; MAX_WRITE_SIZE];
+        let mut backend = B::updater(self, &mut word[..M::WRITE_SIZE]);
+        let applier = Applier::begin(&self.geometry, header, &self.trust, self.product_id, 0, &mut backend)?;
+        Ok(applier.resumed().then(|| (applier.steps_done(), applier.body_done())))
     }
 
     /// The application's `ww_dfu` node (`chunky_ww`), as a firmware makes it at start: the floor read once, ACTIVE

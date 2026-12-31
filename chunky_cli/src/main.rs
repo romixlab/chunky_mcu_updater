@@ -332,7 +332,7 @@ fn run(command: Command) -> Result<()> {
         }
         Command::Chips => {
             for (name, geometry) in PRESETS {
-                println!("{BOLD}{name:<14}{BOLD:#} {}", describe_chip(geometry));
+                println!("{BOLD}{name:<20}{BOLD:#} {}", describe_chip(geometry));
             }
         }
         Command::Completions { shell } => {

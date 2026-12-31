@@ -23,10 +23,13 @@ IDs are stable: never renumbered, never reused. New ids come from `tpm work clai
   reason (bank swap on a single-bank part or a line without it, a part that does not exist in that size or
   bank mode, erase size mismatch, uneven sectors, an image or factory slot that does not fit, sizes off the
   erase unit, the RP boot ROM off RP, a swap across two banks that are apart). Profiles: embassy-boot swap, bank
-  swap, RP boot ROM, and as layout slots in place with a golden image (BOOT-6) and a factory slot (BOOT-7).
+  swap, RP boot ROM, in place with the updater in the bootloader or in a golden image (BOOT-6), and as a layout
+  slot a factory slot (BOOT-7). On a G0B1 code must end at the bank border (ES0548 2.2.10): `Layout::code_end`, a
+  build error when ACTIVE of two slots crosses it, and `payload_from_elf` refuses code behind it in place.
   `embassy_stm32_chip!` reads flash size, erase size, write size and bank layout from embassy-stm32's
   `FLASH_REGIONS`, without a dependency on the HAL. The old presets are worked examples computed this way
-  (F103CB, F103CB with golden, G071RB, G0B1RE one bank / bank swap / with factory, H743ZI, H7A3ZI, RP2354).
+  (F103CB, F103CB with golden, G071RB, G0B1RE one bank / bank swap / with factory, G0B1CE in place, H743ZI, H7A3ZI,
+  RP2354).
   Tests: the layout matrix (every line, sizes, bank modes, profiles, factory, config), 40 real parts against
   embassy-stm32's metadata, compile-fail cases with their messages (`chunky/tests/build_errors`), an update and
   a revert of the worked examples on the simulator. Open: `chunky layout` in the CLI for parts that are not a
@@ -71,7 +74,7 @@ IDs are stable: never renumbered, never reused. New ids come from `tpm work clai
   with its hash with `Applied::Repeat`, no flash operation; anything else under an old index is `NotSameStep`.
   `Applier::is_plan` tells the same session by its 145 header bytes (SPEC §9.2); the session lives in RAM, and
   after a reset the device hashes again and the planner sends what is left (§9.1). Tested through `chunky_ww`
-  (`chunky_sim/tests/ww.rs`). Not done: in place, the restart at the ERASE of the block in flight (BOOT-6).
+  (`chunky_sim/tests/ww.rs`). In place the session survives a reset in the progress record (BOOT-6).
 
 ## ECC — torn words on ECC flash
 
@@ -123,7 +126,8 @@ Design: [SECURITY.md](SECURITY.md).
 - ✅ **SIM-2 power-cut-sweeps** — a cut at every flash operation of a whole update (stage, swap, trial, confirm or
   revert), several ways of tearing each, per family, with chunk equal to and smaller than the erase unit; property
   test with up to four cuts per update. One update loop for every backend (`Device<M, B>`, `tests/common`): the
-  swap and the bank backend run through the same checks.
+  swap and the bank backend run through the same checks. In place has a loop of its own (`tests/in_place.rs`), where
+  a device may also wait in the updater, with and without damage to the progress record.
 - ✅ **SIM-3 parser-fuzz-proptests** — `chunky_sim/tests/fuzz.rs`, proptest, `just fuzz [CASES]` (20000 per property;
   `CHUNKY_FUZZ_CASES`, a small default in `just test`). Garbage and mutated real input into `open_descriptor` (both
   `Trust` kinds; a mutated sealed descriptor is never accepted), the plan header (fixed and ShrinkWrap readers
@@ -137,7 +141,8 @@ Design: [SECURITY.md](SECURITY.md).
 ## SRV — server
 
 - ✅ **SRV-1 planner** — per erase block: skip, program the blank chunks, or erase and program; COPY from anywhere
-  in the running image, else WRITE. Refuses geometry and scheme mismatches. Stats per plan.
+  in the running image, else WRITE. Refuses geometry and scheme mismatches. Stats per plan. In place (SPEC §8.4): no
+  COPY, every block it programs is erased first, the descriptor last.
 - ✅ **SRV-2 blob-store** — content-addressed by chunk hash, in memory and in a directory (checked on read).
 - 📋 **SRV-3 rollout-control** — device table, targets per group, known-bad marks, automatic stop of a rollout.
 - 💡 **SRV-4 delta-shrinkers** — linker order (stable code first) and compressed WRITE chunks, measured first.
@@ -148,8 +153,8 @@ Design: [SECURITY.md](SECURITY.md).
   store is keyed by the same 8 bytes: key it by the full SHA-256 so two colliding chunks cannot replace each
   other (P2625#15oct-0923d).
 - ✅ **SRV-28 elf-payload** — `payload_from_elf`: the `PT_LOAD` segments of an ELF at their load addresses in
-  ACTIVE (`flash_base` per family), gaps `0xFF`; refused when a segment lies outside the image area or the image
-  does not start at ACTIVE.
+  ACTIVE (`flash_base` per family), gaps `0xFF`; refused when a segment lies outside the image area, the image
+  does not start at ACTIVE, or code lies behind the preset's `code_end` (GEO-2).
 
 ## BOOT — boot backends
 
@@ -180,10 +185,16 @@ Design: [SECURITY.md](SECURITY.md).
   either bank, with a used-up log, on G4-like flash, and on the real STM32H743ZI preset. Simulator only: the
   hardware side is HW-2.
 - 📋 **BOOT-3 rp-bootrom-backend** — RP2350/RP2354 boot ROM A/B with try-before-you-buy.
-- 💡 **BOOT-6 in-place-golden** — tiny-flash profile (DESIGN §18): one image slot, updated in place by a small
-  golden recovery image at its own address that owns the transport, so the bootloader stays transport-free;
-  in-slot COPY off in that profile. The layout slot exists (GEO-2, `Profile::InPlaceGolden`, 90 KB for the
-  application on an F103CB against 52 KB with A/B); it has no `FlashGeometry` until the backend does.
+- 🚧 **BOOT-6 in-place-golden** — one image slot, updated in place (DESIGN §18, SPEC §8.3) by the bootloader
+  (`Profile::InPlace`, no FLOOR) or by a small golden image at its own address, so that the bootloader stays
+  transport-free (`Profile::InPlaceGolden`, 90 KB for the application on an F103CB against 52 KB with A/B).
+  `chunky::in_place`: the slot is valid or not, no trial, no revert. `chunky::progress`: the record of SPEC §9.3, the
+  plan header and one write-once flag per finished block, one erase per plan; after a cut `begin` answers the ERASE to
+  go on from, and without a readable record the host reads the manifest again. COPY and a WRITE into a block that the
+  plan did not erase are refused. Preset STM32G0B1CE (64 KB bootloader, 438 KB slot). `chunky_ww` starts without a
+  valid image. Written with its sweeps (`chunky_sim/tests/in_place.rs`), not yet compiled or run. Open: the host side
+  (`chunky_ww_host` reads two slots and waits for `Staged`), a firmware, a plan stored on the device (SPEC §8.2), COPY
+  from later blocks.
 - 💡 **BOOT-7 factory-restore** — a signed image linked for ACTIVE in a slot of its own, copied in by the
   bootloader as the last resort, and a COPY source for deltas. The layout slot exists (GEO-2, `Board::factory`,
   with every profile; per bank with bank swap) and fails the build where it does not fit; nothing reads or
@@ -218,7 +229,8 @@ Design: [SECURITY.md](SECURITY.md).
   `BootBackend`; the firmware's handlers forward. WRITE pieces put together into one chunk, resends within
   `in_flight` (up to `RESEND_WINDOW`) answered and skipped (APPLY-2), a finish answered again, resume by header,
   `Busy` for another plan; `ApplyError` mapped onto `ww_dfu::Error` (`Custom(1)` = `CUSTOM_NOT_BLANK`, the host
-  plans again); `NodeInfo` with product id and seal from the running image (verified at start) and the floor as
+  plans again); in place `Role::Bootloader`, `Profile::InPlace` and no `app` while the slot is not valid (BOOT-6);
+  `NodeInfo` with product id and seal from the running image (verified at start) and the floor as
   `max(floor, running counter)` once confirmed; slot manifest digest = `chunky::manifest::slot_digest`, the same
   as `Release::manifest_digest` on the server. Tested on the STM32H725IG layout (`chips::STM32H725IG`, B135):
   whole updates with lost requests and replies at `in_flight` 1 to 8, a power cut at every flash operation, the
@@ -274,8 +286,8 @@ Design: [SECURITY.md](SECURITY.md).
   position order, three delivery modes with the in-place planner rules (no COPY from a block at or before the
   destination's, every programmed block erased), resume (re-plan from the manifest; session resume by the header
   bytes, APPLY-2; in place restart at the ERASE of the block in flight), segmentation left to the carrier (CAN
-  8 B, Modbus 253 B, `ww_dfu` pieces), the planner-made vectors annotated. Next: Roman reviews; the in-place
-  session record and journal formats (BOOT-6).
+  8 B, Modbus 253 B, `ww_dfu` pieces), the planner-made vectors annotated. The record of a live updater in place is
+  in §9.3. Next: Roman reviews; the journal format of a stored plan (BOOT-6).
 
 - 🧪 **PROTO-3 typed-plan-format** — spike: plan header, signed descriptor and steps as ShrinkWrap types with a
   fixed little-endian layout (`chunky_format`, format 2): one schema, read by the ShrinkWrap path (app, full
