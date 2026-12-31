@@ -641,14 +641,14 @@ impl Ui {
 /// Finds the device again, the way it was selected: by unique id on a CAN bus, else as [`UsbReconnect`] does.
 enum SameDevice {
     Usb(UsbReconnect),
-    Can(CanReconnect),
+    Can(Box<CanReconnect>),
 }
 
 impl SameDevice {
     /// While the device still answers.
     async fn new(selection: &Selection, meta: &ClientMeta) -> Result<Self> {
         Ok(match CanReconnect::new(selection, meta).await? {
-            Some(can) => SameDevice::Can(can),
+            Some(can) => SameDevice::Can(Box::new(can)),
             None => SameDevice::Usb(UsbReconnect::new(selection, meta).await),
         })
     }
