@@ -5,6 +5,17 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- The feature `in-place-only` leaves two-slot layouts out of a bootloader with one slot, for less flash (BOOT-6).
+
+### Changed
+
+- `ww-chunky flash` over CAN waits for the application to start before it connects (BOOT-6).
+- `chunky_ww_host::Reconnect::reconnect` is told what the device was asked to run (NET-2).
+- `ChunkyNode::new` refuses a slot too short for its descriptor with `ConfigError::Slot` (NET-3).
+- The SHA-256 of `chunky` is linked once, for less flash in a bootloader (BOOT-6).
+
 ## [0.12.0] - 2027-01-01
 
 ### Added

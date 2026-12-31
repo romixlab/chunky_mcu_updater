@@ -12,6 +12,8 @@ use wire_weaver_client::can::discovery::{BusDiscovery, DiscoveryConfig, Discover
 use wire_weaver_client::can::{CanBus, CanNodeId};
 use wire_weaver_client::hub::Exclusive;
 use wire_weaver_client::{ClientConfig, ClientMeta, DynClient};
+use ww_chorus_api::Mode;
+use ww_dfu::BootTarget;
 
 /// How long a node may take to tell its unique id: its heartbeat comes once a second.
 const NODE_INFO_WAIT: Duration = Duration::from_secs(4);
@@ -21,6 +23,12 @@ const RESET_WAIT: Duration = Duration::from_secs(1);
 
 /// Between two tries to connect.
 const RETRY: Duration = Duration::from_millis(200);
+
+/// How long an application may take to start: its bootloader checks the image first and listens for a host.
+const APPLICATION_WAIT: Duration = Duration::from_secs(8);
+
+/// Between two looks at the node's heartbeat.
+const LOOK: Duration = Duration::from_millis(100);
 
 /// Shown to other programs that want the device meanwhile.
 const PURPOSE: &str = "ww-chunky flash";
@@ -106,6 +114,22 @@ impl CanReconnect {
         }
     }
 
+    /// Waits until the board at `node` tells that it left its bootloader, [`APPLICATION_WAIT`] at most: it takes a
+    /// host that connects before that for a call to stay.
+    async fn application_started(&self, node: CanNodeId, deadline: Instant) {
+        let deadline = deadline.min(Instant::now() + APPLICATION_WAIT);
+        while self.is_updating(node) && Instant::now() < deadline {
+            sleep(LOOK).await;
+        }
+    }
+
+    fn is_updating(&self, node: CanNodeId) -> bool {
+        let roster = self.discovery.as_ref().map(BusDiscovery::roster).unwrap_or_default();
+        roster
+            .iter()
+            .any(|member| member.node == wire_id(node) && member.heartbeat.mode == Mode::Update)
+    }
+
     /// Takes the hub's exclusive claim on the board under its new node id.
     async fn claim(&mut self, node: CanNodeId) {
         if node == self.node {
@@ -124,10 +148,13 @@ impl CanReconnect {
 }
 
 impl Reconnect for CanReconnect {
-    async fn reconnect(&mut self, timeout: Duration) -> Result<DynClient, String> {
+    async fn reconnect(&mut self, into: BootTarget, timeout: Duration) -> Result<DynClient, String> {
         let deadline = Instant::now() + timeout;
         sleep(RESET_WAIT.min(timeout)).await;
         let node = self.find(deadline).await?;
+        if into == BootTarget::App {
+            self.application_started(node, deadline).await;
+        }
         loop {
             let config = self.config.clone().can(self.bus_name.as_str(), node);
             match DynClient::from_config(config).connect().await {

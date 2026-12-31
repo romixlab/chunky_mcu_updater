@@ -384,7 +384,10 @@ impl Report {
 /// while; `timeout` is how long the host waits in all.
 pub trait Reconnect {
     /// The device, connected again.
-    fn reconnect(&mut self, timeout: Duration) -> impl Future<Output = Result<DynClient, String>>;
+    ///
+    /// `into` is what it was asked to run. A bootloader may take a host that connects early for a call to stay, so
+    /// for [`BootTarget::App`] the host connects once the application is there, where the link can tell.
+    fn reconnect(&mut self, into: BootTarget, timeout: Duration) -> impl Future<Output = Result<DynClient, String>>;
 }
 
 /// The first call's timeout before the layout is known: an STM32H7 sector erase and the link.
@@ -848,7 +851,7 @@ pub async fn reboot_into_trial(
     let (geometry, timeouts) = (node.geometry, node.timeouts);
     drop(node);
     let device = reconnect
-        .reconnect(timeouts.reboot)
+        .reconnect(BootTarget::App, timeouts.reboot)
         .await
         .map_err(UpdateError::Reconnect)?;
     let node = Node::open(&device, Some(geometry), Some(timeouts)).await?;
@@ -876,7 +879,7 @@ pub async fn wait_confirmed(
                 let geometry = node.geometry;
                 drop(node);
                 device = reconnect
-                    .reconnect(timeouts.reboot)
+                    .reconnect(BootTarget::App, timeouts.reboot)
                     .await
                     .map_err(UpdateError::Reconnect)?;
                 node = Node::open(&device, Some(geometry), Some(timeouts)).await?;

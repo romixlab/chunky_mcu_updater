@@ -12,10 +12,31 @@ pub const HASH_LEN: usize = chunky_format::CHUNK_HASH_LEN;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct ChunkHash(pub [u8; HASH_LEN]);
 
+/// SHA-256 as this crate uses it. Out of line: `sha2` puts its block buffer into every place that calls it.
+pub(crate) struct Hasher(Sha256);
+
+impl Hasher {
+    pub(crate) fn new() -> Self {
+        Self(Sha256::new())
+    }
+
+    #[inline(never)]
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    #[inline(never)]
+    pub(crate) fn finish(self) -> [u8; 32] {
+        self.0.finalize().into()
+    }
+}
+
 impl ChunkHash {
     /// Hash of `data`.
     pub fn of(data: &[u8]) -> Self {
-        let full = Sha256::digest(data);
+        let mut sha = Hasher::new();
+        sha.update(data);
+        let full = sha.finish();
         let mut out = [0; HASH_LEN];
         out.copy_from_slice(&full[..HASH_LEN]);
         Self(out)

@@ -655,10 +655,10 @@ impl SameDevice {
 }
 
 impl Reconnect for SameDevice {
-    async fn reconnect(&mut self, timeout: Duration) -> Result<DynClient, String> {
+    async fn reconnect(&mut self, into: BootTarget, timeout: Duration) -> Result<DynClient, String> {
         match self {
-            SameDevice::Usb(usb) => usb.reconnect(timeout).await,
-            SameDevice::Can(can) => can.reconnect(timeout).await,
+            SameDevice::Usb(usb) => usb.reconnect(into, timeout).await,
+            SameDevice::Can(can) => can.reconnect(into, timeout).await,
         }
     }
 }
@@ -704,7 +704,7 @@ impl UsbReconnect {
 }
 
 impl Reconnect for UsbReconnect {
-    async fn reconnect(&mut self, timeout: Duration) -> Result<DynClient, String> {
+    async fn reconnect(&mut self, _into: BootTarget, timeout: Duration) -> Result<DynClient, String> {
         let deadline = tokio::time::Instant::now() + timeout;
         match &self.follow {
             Some(follow) => {

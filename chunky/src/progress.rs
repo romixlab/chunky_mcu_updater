@@ -35,9 +35,9 @@
 //! zeros first, so an erase that is cut short cannot leave a record that looks whole.
 
 use embedded_storage::nor_flash::NorFlash;
-use sha2::{Digest, Sha256};
 
 use crate::ecc::{EccError, ReadFault, try_read};
+use crate::hash::Hasher;
 use crate::hash::is_blank;
 use crate::plan::PLAN_HEADER_LEN;
 
@@ -80,11 +80,11 @@ impl Checkpoint {
     fn encode(&self, header: &[u8; PLAN_HEADER_LEN]) -> [u8; FLAG_LEN] {
         let [e0, e1] = self.erases.to_le_bytes();
         let [w0, w1] = self.writes.to_le_bytes();
-        let mut sha = Sha256::new();
+        let mut sha = Hasher::new();
         sha.update(header);
-        sha.update(self.block.to_le_bytes());
-        sha.update([e0, e1, w0, w1]);
-        let check = sha.finalize();
+        sha.update(&self.block.to_le_bytes());
+        sha.update(&[e0, e1, w0, w1]);
+        let check = sha.finish();
         [e0, e1, w0, w1, check[0], check[1], check[2], check[3]]
     }
 

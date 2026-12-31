@@ -214,14 +214,14 @@ pub struct Follow<'a> {
 impl Follow<'_> {
     /// The device after its next reset.
     pub async fn reconnect_now(&mut self) -> DynClient {
-        self.reconnect(Duration::from_secs(5))
+        self.reconnect(BootTarget::App, Duration::from_secs(5))
             .await
             .expect("the device comes back")
     }
 }
 
 impl Reconnect for Follow<'_> {
-    async fn reconnect(&mut self, timeout: Duration) -> Result<DynClient, String> {
+    async fn reconnect(&mut self, _into: BootTarget, timeout: Duration) -> Result<DynClient, String> {
         let boot = tokio::time::timeout(timeout, self.device.boots.recv())
             .await
             .map_err(|_| "the device did not come back".to_string())?

@@ -192,9 +192,9 @@ Design: [SECURITY.md](SECURITY.md).
   plan header and one write-once flag per finished block, one erase per plan; after a cut `begin` answers the ERASE to
   go on from, and without a readable record the host reads the manifest again. COPY and a WRITE into a block that the
   plan did not erase are refused. Preset STM32G0B1CE (64 KB bootloader, 438 KB slot). `chunky_ww` starts without a
-  valid image. Its sweeps (`chunky_sim/tests/in_place.rs`) pass with 500 seeds. Host side:
-  `chunky_ww_host::flash_in_place` (NET-2). Open: a firmware, a plan stored on the device (SPEC §8.2), COPY from later
-  blocks.
+  valid image. The feature `in-place-only` leaves the code for two slots out of such a bootloader. Its sweeps
+  (`chunky_sim/tests/in_place.rs`) pass with 500 seeds. Host side: `chunky_ww_host::flash_in_place` (NET-2). Open: a
+  firmware, a plan stored on the device (SPEC §8.2), COPY from later blocks.
 - 💡 **BOOT-7 factory-restore** — a signed image linked for ACTIVE in a slot of its own, copied in by the
   bootloader as the last resort, and a COPY source for deltas. The layout slot exists (GEO-2, `Board::factory`,
   with every profile; per bank with bank swap) and fails the build where it does not fit; nothing reads or
