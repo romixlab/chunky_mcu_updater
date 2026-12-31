@@ -381,7 +381,9 @@ Design: [SECURITY.md](SECURITY.md).
 - ✅ **DEV-1 repo-dev-rules** — AGENTS.md, CLAUDE.md, FEATURES.md, CHANGELOG.md, SECURITY.md, justfile with
   default, test, lint, install, deploy.
 - 💡 **DEV-2 delta-flash-dev-loop** — the in-place delta path as a faster reflash than probe-rs during development
-  (only changed sectors written); measure first on two real dev builds (depends on SRV-4 stable-code-first layout).
+  (only changed sectors written). Measured 31 Dec 2026 (`bench/results/delta-2026-12-31`): a source or dependency
+  change rewrites every 2 KB page of the B129A release build, so a page delta saves nothing and a delta over the ST
+  ROM bootloader is not worth building. Depends on SRV-4 stable-code-first layout.
 
 ## Known gaps and findings
 
