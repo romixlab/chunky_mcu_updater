@@ -17,6 +17,7 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Built on wire_weaver 0.33.0 and ww_stdlib 0.36.0 (`ww_dfu` 0.3).
 - `ChunkyNode` starts without a valid image in place, and `running()` returns an `Option` (NET-1).
 - `Applier::keep_progress` is called before and after each step in place (BOOT-6).
 
