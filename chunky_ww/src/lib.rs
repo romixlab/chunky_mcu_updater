@@ -138,6 +138,8 @@ pub enum ConfigError {
     Running(ImageError),
     /// The boot backend failed.
     Backend,
+    /// The flash given for ACTIVE or DFU is shorter than the slot, the descriptor at its end included.
+    Slot,
 }
 
 /// A WRITE being put together from its pieces.
@@ -279,6 +281,9 @@ where
         }
         if config.product.len() > usize::from(MAX_PRODUCT_LEN.get()) {
             return Err(ConfigError::Product);
+        }
+        if active.capacity().min(dfu.capacity()) < geometry.active.len as usize {
+            return Err(ConfigError::Slot);
         }
         let (scratch, step) = buf.split_at_mut(chunk);
         let expect = Expect {

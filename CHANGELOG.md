@@ -11,6 +11,7 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `ChunkyNode::new` refuses a slot too short for its descriptor with `ConfigError::Slot` (NET-3).
 - The SHA-256 of `chunky` is linked once, for less flash in a bootloader (BOOT-6).
 
 ## [0.12.0] - 2027-01-01

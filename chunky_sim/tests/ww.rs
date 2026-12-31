@@ -5,15 +5,15 @@ mod common;
 
 use chunky::chips::STM32H725IG;
 use chunky::plan::PLAN_HEADER_LEN;
-use chunky::{BootState as ChunkyState, RESEND_WINDOW};
+use chunky::{BootState as ChunkyState, Part, RESEND_WINDOW};
 use chunky_server::{Manifest, Plan, Policy, Release, plan};
-use chunky_sim::{Device, H7, H7Mini, SIM_PRODUCT, SimNode, Swap};
+use chunky_sim::{Backend, Device, H7, H7Mini, SIM_PRODUCT, SimNode, Swap};
 use chunky_ww::ww_dfu::{
     self, BootState, BulkStatus, ChunkState, Error, MAX_CHUNKS_PAGE, Outcome, PlanAck, Profile, Role, Slot, SlotSwitch,
     StageEvent, Target,
 };
 use chunky_ww::ww_si::{self, Index};
-use chunky_ww::{CUSTOM_NOT_BLANK, Limits};
+use chunky_ww::{CUSTOM_NOT_BLANK, ChunkyNode, ConfigError, Limits, NodeConfig};
 use common::ww::{Call, Link, OverWw, Pushed, calls, limits, push, read_manifest};
 use common::{App, World, run_update_by, signer};
 
@@ -110,6 +110,41 @@ fn staged(world: &World) -> Device<H7> {
         assert_eq!(node.boot_state(), Ok(BootState::Staged));
     });
     device
+}
+
+/// A slot without the room for its descriptor would take every step of an update but those of its last block.
+#[test]
+fn a_slot_that_is_too_short_is_refused_at_the_start() {
+    let world = h725();
+    let device = booted(&world);
+    let config = || NodeConfig {
+        geometry: &device.geometry,
+        trust: device.trust,
+        product_id: device.product_id,
+        product: SIM_PRODUCT,
+        floor: 0,
+        limits: limits(1024, 1),
+    };
+    let slot = Part::new(&device.flash, device.geometry.active);
+    let dfu = Part::new(&device.flash, device.geometry.dfu);
+    let short = device.geometry.image_len();
+    let whole = device.geometry.active.len;
+    for (active_len, dfu_len, refused) in [
+        (whole, short, Some(ConfigError::Slot)),
+        (short, whole, Some(ConfigError::Slot)),
+        (whole, whole, None),
+    ] {
+        let mut word = [0; 32];
+        let mut buf = vec![0; chunky_ww::buf_len(&device.geometry)];
+        let node = ChunkyNode::new(
+            config(),
+            slot.prefix(active_len),
+            dfu.prefix(dfu_len),
+            <Swap as Backend<H7>>::updater(&device, &mut word),
+            &mut buf,
+        );
+        assert_eq!(node.err(), refused, "ACTIVE {active_len}, DFU {dfu_len}");
+    }
 }
 
 #[test]
@@ -904,7 +939,7 @@ fn bank_backend() {
 #[test]
 fn withdrawing_a_staged_image_survives_a_cut() {
     use chunky::chips::STM32G0B1RE_BANK;
-    use chunky_sim::{Backend, Bank, FlashModel, G0};
+    use chunky_sim::{Bank, FlashModel, G0};
 
     fn sweep<M: FlashModel, B: Backend<M>>(world: &World) {
         for cut in 0..16u64 {
