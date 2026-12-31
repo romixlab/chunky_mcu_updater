@@ -17,5 +17,5 @@ pub mod vectors;
 pub use elf::{ElfError, payload_from_elf};
 pub use image::{ImageBuildError, ImageMeta, Signer, build_image};
 pub use manifest::{Manifest, ManifestParseError};
-pub use planner::{Plan, PlanStats, PlanningError, Policy, Release, Warning, plan};
+pub use planner::{Plan, PlanReadError, PlanStats, PlanningError, Policy, Release, Warning, plan};
 pub use store::{BlobStore, DirStore, MemStore};

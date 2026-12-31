@@ -20,7 +20,7 @@ use std::io;
 use chunky::descriptor::{DESCRIPTOR_LEN, ImageDescriptor, split_descriptor};
 use chunky::geometry::FlashGeometry;
 use chunky::manifest::ChunkState;
-use chunky::plan::{PLAN_HEADER_LEN, PlanHeader, Step};
+use chunky::plan::{PLAN_HEADER_LEN, PlanError, PlanHeader, Step, StepView, read_header_fixed, read_step, step_len};
 use chunky::{ChunkHash, ImageError};
 use chunky_format::{FORMAT, List, PLAN_MAGIC};
 
@@ -223,6 +223,110 @@ impl Plan {
     }
 }
 
+/// Why bytes are not a plan for a layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanReadError {
+    /// The header or a step does not read.
+    Format(PlanError),
+    /// It is for another flash layout.
+    GeometryMismatch,
+    /// The steps are not as many, or not as long, as the header says.
+    Length,
+    /// A WRITE does not hold one chunk with the hash it names.
+    BadData {
+        /// The step.
+        step: usize,
+    },
+}
+
+impl std::fmt::Display for PlanReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PlanReadError::Format(e) => write!(f, "not a plan: {e:?}"),
+            PlanReadError::GeometryMismatch => write!(f, "the plan is for another flash layout"),
+            PlanReadError::Length => write!(f, "the plan is not as long as its header says"),
+            PlanReadError::BadData { step } => write!(f, "step {step} does not hold the chunk it names"),
+        }
+    }
+}
+
+impl std::error::Error for PlanReadError {}
+
+impl From<PlanError> for PlanReadError {
+    fn from(e: PlanError) -> Self {
+        PlanReadError::Format(e)
+    }
+}
+
+impl Plan {
+    /// Longest plan for `geometry`: every block erased and every chunk written.
+    pub fn encoded_len_max(geometry: &FlashGeometry) -> usize {
+        let erases = geometry.blocks() as usize * (1 + Step::ERASE_HEAD_LEN);
+        let writes = geometry.chunks() as usize * (1 + Step::WRITE_HEAD_LEN + geometry.chunk as usize);
+        PLAN_HEADER_LEN + erases + writes
+    }
+
+    /// Reads what [`Plan::encode`] wrote, for a host that kept a plan. The seal of the image is not checked here, and
+    /// there are no warnings: they were shown when the plan was made.
+    pub fn decode(bytes: &[u8], geometry: &FlashGeometry) -> Result<Self, PlanReadError> {
+        let header = read_header_fixed(bytes)?;
+        if header.geometry_id != geometry.id() {
+            return Err(PlanReadError::GeometryMismatch);
+        }
+        let mut rest = bytes.get(PLAN_HEADER_LEN..).ok_or(PlanReadError::Length)?;
+        if rest.len() != header.body_len as usize {
+            return Err(PlanReadError::Length);
+        }
+        let mut stats = PlanStats {
+            wire_bytes: bytes.len(),
+            image_bytes: geometry.active.len as usize,
+            ..PlanStats::default()
+        };
+        let mut steps = Vec::new();
+        while !rest.is_empty() {
+            let view = read_step(rest)?;
+            steps.push(match &view {
+                StepView::Erase(erase) => {
+                    stats.erased_blocks += 1;
+                    PlanStep::Erase { block: erase.block() }
+                }
+                StepView::Copy(copy) => {
+                    stats.copied += 1;
+                    PlanStep::Copy {
+                        dst: copy.dst(),
+                        src: copy.src(),
+                        hash: ChunkHash(copy.hash()),
+                    }
+                }
+                StepView::Write(write) => {
+                    let data = write.data().as_bytes();
+                    let hash = ChunkHash(write.hash());
+                    if data.len() != geometry.chunk as usize || ChunkHash::of(data) != hash {
+                        return Err(PlanReadError::BadData { step: steps.len() });
+                    }
+                    stats.written += 1;
+                    PlanStep::Write {
+                        dst: write.dst(),
+                        hash,
+                        data: data.to_vec(),
+                    }
+                }
+            });
+            rest = rest.get(step_len(&view)..).ok_or(PlanReadError::Length)?;
+        }
+        if steps.len() != header.step_count as usize {
+            return Err(PlanReadError::Length);
+        }
+        stats.skipped = geometry.chunks().saturating_sub(stats.copied + stats.written);
+        Ok(Self {
+            header,
+            steps,
+            stats,
+            warnings: Vec::new(),
+        })
+    }
+}
+
 /// Plans the update of the device behind `manifest` to `release`.
 pub fn plan(
     geometry: &FlashGeometry,
@@ -333,4 +437,65 @@ pub fn plan(
         stats,
         warnings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ImageMeta, MemStore, Signer, build_image};
+    use chunky::chips::STM32G0B1CE_IN_PLACE;
+    use chunky::manifest::manifest_header;
+
+    /// The plan of a small image for a blank slot.
+    fn sample() -> Plan {
+        let geometry = &STM32G0B1CE_IN_PLACE;
+        let meta = ImageMeta {
+            product_id: 1,
+            version: 2,
+            security_counter: 0,
+        };
+        let signer = Signer::Unsigned;
+        let image = build_image(&[0x5A; 5000], geometry, &meta, &signer).unwrap();
+        let mut store = MemStore::default();
+        let release = Release::add(&image, geometry, &mut store).unwrap();
+        let blank = vec![ChunkState::Blank; geometry.chunks() as usize];
+        let manifest = Manifest {
+            header: manifest_header(geometry, signer.trust().scheme()),
+            active: blank.clone(),
+            dfu: blank,
+        };
+        plan(geometry, &manifest, &release, &store, &Policy::default()).unwrap()
+    }
+
+    #[test]
+    fn a_plan_reads_back() {
+        let plan = sample();
+        let encoded = plan.encode();
+        assert!(encoded.len() <= Plan::encoded_len_max(&STM32G0B1CE_IN_PLACE));
+        let read = Plan::decode(&encoded, &STM32G0B1CE_IN_PLACE).unwrap();
+        assert_eq!(
+            (read.header, &read.steps, read.stats),
+            (plan.header, &plan.steps, plan.stats)
+        );
+    }
+
+    #[test]
+    fn a_damaged_plan_is_refused() {
+        let encoded = sample().encode();
+        let geometry = &STM32G0B1CE_IN_PLACE;
+        for len in (0..PLAN_HEADER_LEN + 40).chain([encoded.len() - 1]) {
+            assert!(Plan::decode(&encoded[..len], geometry).is_err(), "cut to {len} bytes");
+        }
+        let longer = [&encoded[..], &[0]].concat();
+        assert_eq!(Plan::decode(&longer, geometry), Err(PlanReadError::Length));
+        // a byte of a chunk
+        let mut flipped = encoded.clone();
+        flipped[PLAN_HEADER_LEN + 100] ^= 1;
+        assert_eq!(
+            Plan::decode(&flipped, geometry),
+            Err(PlanReadError::BadData { step: 1 })
+        );
+        let other = &chunky::chips::STM32G0B1RE;
+        assert_eq!(Plan::decode(&encoded, other), Err(PlanReadError::GeometryMismatch));
+    }
 }
