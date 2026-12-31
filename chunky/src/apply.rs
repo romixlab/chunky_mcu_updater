@@ -15,6 +15,11 @@
 //! - A COPY source and WRITE data must have the hash the step names, and the chunk is read back afterwards.
 //! - The image is switched to only after the whole of it verifies against the descriptor announced up front.
 //!
+//! In place ([`FlashGeometry::in_place`]) the slot written is the running image, so two rules are stricter: a plan
+//! has no COPY, and a chunk is programmed only when this plan erased its block. Every block can then be done again
+//! from its ERASE, and [`Applier::keep_progress`] records the finished ones, so the plan goes on after a power cut
+//! where it stopped ([`crate::progress`]).
+//!
 //! A step that breaks a rule stops the plan with a named error. What is already in DFU stays: the next manifest
 //! tells the server where things stand.
 
@@ -28,6 +33,7 @@ use crate::hash::{ChunkHash, HASH_LEN, is_blank};
 use crate::plan::{
     PLAN_HEADER_LEN, PlanError, Step, StepView, read_header_fixed, read_step, step_len, step_len_from_head,
 };
+use crate::progress::{Checkpoint, Found};
 
 /// Why a plan was stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +72,10 @@ pub enum ApplyError {
     SourceMismatch,
     /// The source of a COPY faults on ECC.
     SourceUnreadable,
+    /// In place: a COPY. Its source may be gone after a power cut, so the data has to be sent.
+    CopyInPlace,
+    /// In place: a chunk to program in a block that this plan did not erase first.
+    NotErased,
     /// The chunk to program is not blank.
     NotBlank,
     /// The chunk does not read back as programmed.
@@ -94,10 +104,52 @@ pub struct Applier<'g> {
     body_left: u32,
     /// The last steps run, by index modulo [`RESEND_WINDOW`].
     recent: [Option<StepId>; RESEND_WINDOW],
+    /// In place: what is recorded of this plan.
+    progress: Progress,
+}
+
+/// In place: the counts of the progress record, and what of it is still to be written.
+#[derive(Clone, Copy, Debug)]
+struct Progress {
+    /// What the record said when the plan began.
+    found: Found,
+    /// The backend knows that the plan is running.
+    started: bool,
+    /// The block erased last since `begin`.
+    erased: Option<u16>,
+    erases: u16,
+    writes: u16,
+    /// A finished block the record does not have yet.
+    unsaved: Option<Checkpoint>,
+}
+
+impl Progress {
+    const NEW: Self = Self {
+        found: Found::Nothing,
+        started: false,
+        erased: None,
+        erases: 0,
+        writes: 0,
+        unsaved: None,
+    };
+
+    /// The block erased last is finished with the steps run so far.
+    fn close_block(&mut self) {
+        if let Some(block) = self.erased {
+            self.unsaved = Some(Checkpoint {
+                block,
+                erases: self.erases,
+                writes: self.writes,
+            });
+        }
+    }
 }
 
 impl<'g> Applier<'g> {
     /// Checks the plan header and the target's descriptor. Writes nothing.
+    ///
+    /// In place, a plan that a reset interrupted goes on where the progress record says: [`resumed`](Self::resumed)
+    /// is then true and [`steps_done`](Self::steps_done) is the index of the ERASE to go on from.
     pub fn begin<B: BootBackend>(
         geometry: &'g FlashGeometry,
         header: &[u8; PLAN_HEADER_LEN],
@@ -127,7 +179,7 @@ impl<'g> Applier<'g> {
         if !backend.boot_state().map_err(|_| ApplyError::Backend)?.may_stage() {
             return Err(ApplyError::NotConfirmed);
         }
-        Ok(Self {
+        let mut applier = Self {
             geometry,
             trust: *trust,
             expect,
@@ -139,7 +191,96 @@ impl<'g> Applier<'g> {
             body_len: header.body_len,
             body_left: header.body_len,
             recent: [None; RESEND_WINDOW],
-        })
+            progress: Progress::NEW,
+        };
+        if geometry.in_place() {
+            let found = backend.find_progress(&bytes).map_err(|_| ApplyError::Backend)?;
+            applier.resume(found);
+        }
+        Ok(applier)
+    }
+
+    /// Goes on from what the progress record said. Counts that this plan cannot have are no record.
+    fn resume(&mut self, found: Found) {
+        let Found::UpTo(done) = found else {
+            self.progress.found = found;
+            return;
+        };
+        let geometry = self.geometry;
+        let (block, erases, writes) = (done.block as u32, done.erases as u32, done.writes as u32);
+        let steps = erases + writes;
+        let body = erases as u64 * (1 + Step::ERASE_HEAD_LEN) as u64 + writes as u64 * write_len(geometry) as u64;
+        let possible = block < geometry.blocks()
+            && (1..=block + 1).contains(&erases)
+            && writes <= erases * geometry.chunks_per_block()
+            && steps <= self.step_count
+            && body <= self.body_len as u64
+            && (steps == self.step_count) == (body == self.body_len as u64);
+        if !possible {
+            return;
+        }
+        self.steps_left = self.step_count - steps;
+        self.body_left = self.body_len - body as u32;
+        self.next_position = (block + 1) * geometry.chunks_per_block() * 2;
+        self.progress = Progress {
+            found,
+            erases: done.erases,
+            writes: done.writes,
+            ..Progress::NEW
+        };
+    }
+
+    /// In place: true when the progress record knew this plan. It goes on at step [`steps_done`](Self::steps_done),
+    /// which is 0 when no block was finished.
+    pub fn resumed(&self) -> bool {
+        self.progress.found != Found::Nothing
+    }
+
+    /// In place: brings the progress record up to date. With two slots it does nothing.
+    ///
+    /// Call it before the first step runs, which starts the record of a new plan, and after every step (or every
+    /// piece of a stream), which writes the flag of a block that is finished. A flag that is written late or never
+    /// is safe: after a power cut its block is done again.
+    pub fn keep_progress<B: BootBackend>(&mut self, backend: &mut B) -> Result<(), ApplyError> {
+        if !self.geometry.in_place() {
+            return Ok(());
+        }
+        if !self.progress.started {
+            backend
+                .start_progress(&self.header, self.progress.found)
+                .map_err(|_| ApplyError::Backend)?;
+            self.progress.started = true;
+        }
+        if let Some(done) = self.progress.unsaved.take() {
+            backend
+                .block_done(&self.header, &done)
+                .map_err(|_| ApplyError::Backend)?;
+        }
+        Ok(())
+    }
+
+    /// In place: a step was refused with `error`. When the plan is at fault and not the flash or a byte of data, its
+    /// progress record is dropped.
+    ///
+    /// Two plans to the same image can have equal headers and other steps, when the slot was written by something
+    /// else in between. The record would then name a step that is no ERASE in the new plan, again and again; without
+    /// it the plan starts from its first step.
+    pub fn step_refused<B: BootBackend>(&mut self, error: &ApplyError, backend: &mut B) -> Result<(), ApplyError> {
+        let plan_at_fault = matches!(
+            error,
+            ApplyError::Plan(_)
+                | ApplyError::TooManySteps
+                | ApplyError::BodyLength
+                | ApplyError::OutOfOrder
+                | ApplyError::OutOfRange
+                | ApplyError::BadData
+                | ApplyError::CopyInPlace
+                | ApplyError::NotErased
+        );
+        if self.geometry.in_place() && plan_at_fault {
+            backend.drop_progress().map_err(|_| ApplyError::Backend)?;
+        }
+        Ok(())
     }
 
     /// Bytes of the step that starts with `head`, for a receiver that frames steps out of a stream: `Ok(None)`
@@ -334,6 +475,18 @@ impl<'g> Applier<'g> {
         if position < self.next_position {
             return Err(ApplyError::OutOfOrder);
         }
+        if geometry.in_place() {
+            match op {
+                StepOp::Erase { .. } => {}
+                StepOp::Copy { .. } => return Err(ApplyError::CopyInPlace),
+                StepOp::Write { dst, .. } => {
+                    let block = dst as u32 / geometry.chunks_per_block();
+                    if self.progress.erased.map(u32::from) != Some(block) {
+                        return Err(ApplyError::NotErased);
+                    }
+                }
+            }
+        }
 
         match op {
             StepOp::Erase { block } => {
@@ -369,10 +522,33 @@ impl<'g> Applier<'g> {
         self.next_position = position + 1;
         self.steps_left -= 1;
         self.body_left -= len as u32;
+        if geometry.in_place() {
+            self.count(&op);
+        }
         Ok(())
     }
 
-    /// Verifies the whole staged image and tells the backend to switch to it at the next reset.
+    /// Counts a step that ran for the progress record. The next ERASE finishes the block before it, the last step
+    /// its own.
+    fn count(&mut self, op: &StepOp<'_>) {
+        let progress = &mut self.progress;
+        match *op {
+            StepOp::Erase { block } => {
+                progress.close_block();
+                progress.erased = Some(block);
+                progress.erases += 1;
+            }
+            StepOp::Write { .. } => progress.writes += 1,
+            StepOp::Copy { .. } => {}
+        }
+        if self.steps_left == 0 {
+            progress.close_block();
+        }
+    }
+
+    /// Verifies the whole written image and tells the backend to switch to it at the next reset; in place it is
+    /// bootable from then on. When it does not verify, the progress record of the plan is dropped, so that the same
+    /// plan does not end here again.
     pub fn finish<D, B>(self, dfu: &mut D, backend: &mut B, buf: &mut [u8]) -> Result<ImageDescriptor, ApplyError>
     where
         D: NorFlash,
@@ -385,10 +561,20 @@ impl<'g> Applier<'g> {
         if self.body_left != 0 {
             return Err(ApplyError::BodyLength);
         }
-        let descriptor = verify_image(dfu, &self.trust, &self.expect, buf).map_err(ApplyError::Image)?;
-        if descriptor != self.descriptor {
-            return Err(ApplyError::WrongImage);
-        }
+        let verified = match verify_image(dfu, &self.trust, &self.expect, buf) {
+            Ok(descriptor) if descriptor == self.descriptor => Ok(descriptor),
+            Ok(_) => Err(ApplyError::WrongImage),
+            // Says nothing about the image.
+            Err(ImageError::Flash) => return Err(ApplyError::Image(ImageError::Flash)),
+            Err(e) => Err(ApplyError::Image(e)),
+        };
+        let descriptor = match verified {
+            Ok(descriptor) => descriptor,
+            Err(e) => {
+                backend.drop_progress().map_err(|_| ApplyError::Backend)?;
+                return Err(e);
+            }
+        };
         backend.mark_staged().map_err(|_| ApplyError::Backend)?;
         Ok(descriptor)
     }

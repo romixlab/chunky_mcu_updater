@@ -142,23 +142,30 @@ is typed.
 | `series-rp235x` | `Rp235x` | byte, bits to zero | 4 KB | one |
 
 Profiles: `Swap` (embassy-boot A/B), `BankSwap` (dual-bank parts), `RpBootrom` (boot ROM A/B, backend is
-BOOT-3), and as layout slots for what is planned `InPlaceGolden` (BOOT-6) and `factory: true` (BOOT-7).
+BOOT-3), `InPlace` (one slot, the bootloader is the updater) and `InPlaceGolden` (one slot, a golden image is the
+updater), and as a layout slot for what is planned `factory: true` (BOOT-7).
+
+On an STM32G0B1 all code must lie in the first flash bank (first 256 KB of 512 KB): a branch into the other bank can
+fail with the prefetch on (ES0548 section 2.2.10, no workaround). `Layout::code_end` is that limit. With two slots the
+whole of ACTIVE ends there, else the build stops with `code would lie in both flash banks`. With one slot ACTIVE may
+go on behind it, for constants only: `chunky image build` and `payload_from_elf` refuse an ELF of such a preset with
+code behind the limit, and a raw binary cannot be checked.
 
 Worked examples (`chunky::chips`, `chunky chips`):
 
 | Part | Chunk / erase / write | Profile | Image | State |
 |---|---|---|---|---|
 | STM32F103CB | 1 KB / 1 KB / 16 bit | embassy-boot swap | 52 KB | simulated |
-| STM32F103CB, golden | 1 KB / 1 KB / 16 bit | in place, 16 KB golden image | 90 KB | layout only (BOOT-6) |
+| STM32F103CB, golden | 1 KB / 1 KB / 16 bit | in place, 16 KB golden image | 90 KB | simulated (BOOT-6) |
 | STM32G071RB | 2 KB / 2 KB / 64 bit + ECC | embassy-boot swap | 52 KB | simulated |
-| STM32G0B1RE | 2 KB / 2 KB / 64 bit + ECC | embassy-boot swap | 240 KB | simulated; first hardware (HW-1) |
+| STM32G0B1RE | 2 KB / 2 KB / 64 bit + ECC | embassy-boot swap | 226 KB | simulated; first hardware (HW-1) |
 | STM32G0B1RE, dual bank | 2 KB / 2 KB / 64 bit + ECC | hardware bank swap | 230 KB | simulated |
 | STM32G0B1RE, factory | 2 KB / 2 KB / 64 bit + ECC | embassy-boot swap + factory slot | 160 KB | layout only (BOOT-7) |
+| STM32G0B1CE, in place | 2 KB / 2 KB / 64 bit + ECC | in place, updater in a 64 KB bootloader | 438 KB, code in the first 192 KB | simulated (BOOT-6) |
 | STM32H743ZI | 2 KB / 128 KB / 256 bit + ECC | hardware bank swap | 768 KB | simulated; hardware is HW-2 |
 | STM32H7A3ZI | 2 KB / 8 KB / 128 bit + ECC | hardware bank swap | 952 KB | simulated |
 | RP2354 | 4 KB / 4 KB / byte | boot ROM A/B | 988 KB | layout and flash model; backend is BOOT-3 |
 
 ## Not planned
 
-Binary diffing inside a chunk, multi-generation rollback, and updates of the bootloader itself. In-place
-updates of a single partition are an idea again, with a golden recovery image next to it (BOOT-6).
+Binary diffing inside a chunk, multi-generation rollback, and updates of the bootloader itself.

@@ -31,11 +31,13 @@ pub const STM32F103CB_LAYOUT: Layout =
 pub const STM32F103CB: FlashGeometry = STM32F103CB_LAYOUT.geometry();
 
 /// STM32F103CB with one image slot updated in place by a 16 KB golden image (BOOT-6): 90 KB for the application
-/// where the swap layout has 52 KB. Layout only, the backend is to come.
+/// where the swap layout has 52 KB.
 pub const STM32F103CB_GOLDEN_LAYOUT: Layout = Layout::checked_for_any_series(
     Chip::single(Line::F1, 128 * KB),
     board(Profile::InPlaceGolden { golden: 16 * KB }, 20 * KB, KB),
 );
+/// Geometry of [`STM32F103CB_GOLDEN_LAYOUT`].
+pub const STM32F103CB_GOLDEN: FlashGeometry = STM32F103CB_GOLDEN_LAYOUT.geometry();
 
 /// STM32G071RB (128 KB in 2 KB pages, one bank), embassy-boot swap: 16 KB bootloader, 52 KB ACTIVE.
 pub const STM32G071RB_LAYOUT: Layout =
@@ -44,13 +46,26 @@ pub const STM32G071RB_LAYOUT: Layout =
 pub const STM32G071RB: FlashGeometry = STM32G071RB_LAYOUT.geometry();
 
 /// STM32G0B1RE (512 KB in 2 KB pages) as one bank, embassy-boot swap: 24 KB bootloader, 4 KB STATE, FLOOR,
-/// 240 KB ACTIVE, 242 KB DFU.
+/// 226 KB ACTIVE up to the bank border at 256 KB ([`crate::series`] says why), 228 KB DFU, 28 KB spare.
 pub const STM32G0B1RE_LAYOUT: Layout = Layout::checked_for_any_series(
     Chip::single(Line::G0B1, 512 * KB),
     board(Profile::Swap, 24 * KB, 2 * KB),
 );
 /// Geometry of [`STM32G0B1RE_LAYOUT`].
 pub const STM32G0B1RE: FlashGeometry = STM32G0B1RE_LAYOUT.geometry();
+
+/// STM32G0B1CE of the B129A (512 KB in 2 KB pages), one slot updated in place by the bootloader (BOOT-6): 64 KB
+/// bootloader, 438 KB for the application from `0x0801_0000`, the 2 KB progress record at `0x0807_D800`, 8 KB of
+/// settings at the end. All code must end at `0x0804_0000` ([`Layout::code_end`]); constants may go on behind it.
+pub const STM32G0B1CE_IN_PLACE_LAYOUT: Layout = Layout::checked_for_any_series(
+    Chip::single(Line::G0B1, 512 * KB),
+    Board {
+        config: 8 * KB,
+        ..board(Profile::InPlace, 64 * KB, 2 * KB)
+    },
+);
+/// Geometry of [`STM32G0B1CE_IN_PLACE_LAYOUT`].
+pub const STM32G0B1CE_IN_PLACE: FlashGeometry = STM32G0B1CE_IN_PLACE_LAYOUT.geometry();
 
 /// STM32G0B1RE in dual-bank mode, hardware bank swap (nSWAP_BANK): per 256 KB bank a 24 KB bootloader, a
 /// 230 KB image, and STATE (first bank) or FLOOR (second) in the last page.
@@ -113,28 +128,39 @@ pub const RP2354_LAYOUT: Layout = Layout::checked_for_any_series(
 /// Geometry of [`RP2354_LAYOUT`].
 pub const RP2354: FlashGeometry = RP2354_LAYOUT.geometry();
 
-/// Every preset that has a geometry, by name, for host tools.
-pub const PRESETS: [(&str, &FlashGeometry); 8] = [
+/// Every preset by name, for host tools.
+pub const PRESETS: [(&str, &FlashGeometry); 10] = [
     ("stm32f103cb", &STM32F103CB),
+    ("stm32f103cb-golden", &STM32F103CB_GOLDEN),
     ("stm32g071rb", &STM32G071RB),
     ("stm32g0b1re", &STM32G0B1RE),
     ("stm32g0b1re-bank", &STM32G0B1RE_BANK),
+    ("stm32g0b1ce-in-place", &STM32G0B1CE_IN_PLACE),
     ("stm32h743zi", &STM32H743ZI),
     ("stm32h725ig", &STM32H725IG),
     ("stm32h7a3zi", &STM32H7A3ZI),
     ("rp2354", &RP2354),
 ];
 
-/// Every worked layout by name, those without a backend yet included.
-pub const LAYOUTS: [(&str, &Layout); 10] = [
+/// Every worked layout by name, those that are layout only included.
+pub const LAYOUTS: [(&str, &Layout); 11] = [
     ("stm32f103cb", &STM32F103CB_LAYOUT),
     ("stm32f103cb-golden", &STM32F103CB_GOLDEN_LAYOUT),
     ("stm32g071rb", &STM32G071RB_LAYOUT),
     ("stm32g0b1re", &STM32G0B1RE_LAYOUT),
     ("stm32g0b1re-bank", &STM32G0B1RE_BANK_LAYOUT),
     ("stm32g0b1re-factory", &STM32G0B1RE_FACTORY_LAYOUT),
+    ("stm32g0b1ce-in-place", &STM32G0B1CE_IN_PLACE_LAYOUT),
     ("stm32h743zi", &STM32H743ZI_LAYOUT),
     ("stm32h725ig", &STM32H725IG_LAYOUT),
     ("stm32h7a3zi", &STM32H7A3ZI_LAYOUT),
     ("rp2354", &RP2354_LAYOUT),
 ];
+
+/// Where the code of an image for `geometry` must end ([`Layout::code_end`]), when it is the geometry of a preset.
+pub fn code_end(geometry: &FlashGeometry) -> Option<u32> {
+    LAYOUTS
+        .iter()
+        .find(|(_, layout)| layout.geometry() == *geometry)
+        .map(|(_, layout)| layout.code_end)
+}

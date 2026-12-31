@@ -5,6 +5,24 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- One image slot updated in place: `chunky::in_place` boots a verified slot or stays in the updater (BOOT-6).
+- `chunky::progress` keeps the plan's progress in flash, so an update in place resumes after a power cut (BOOT-6).
+- Layout profile `InPlace`, and presets `stm32g0b1ce-in-place` and `stm32f103cb-golden` (GEO-2).
+- Backend number 4, one slot in place, in the manifest header and the geometry id (GEO-1).
+- The planner plans in place without COPY and erases every block it programs (SRV-1).
+- `payload_from_elf` refuses code behind the flash bank border on in-place STM32G0B1 presets (SRV-28).
+
+### Changed
+
+- `ChunkyNode` starts without a valid image in place, and `running()` returns an `Option` (NET-1).
+- `Applier::keep_progress` is called before and after each step in place (BOOT-6).
+
+### Fixed
+
+- `stm32g0b1re` no longer crosses the bank border (ES0548 2.2.10): ACTIVE is 226 KB, its geometry id changes (GEO-2).
+
 ## [0.11.13] - 2026-12-15
 
 ### Changed

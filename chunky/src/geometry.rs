@@ -42,6 +42,7 @@
 //! ```
 
 use crate::descriptor::DESCRIPTOR_LEN;
+use crate::progress::record_len;
 
 /// Flash family: decides the write rules the layout must respect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +68,8 @@ pub enum BackendKind {
     Bank = 2,
     /// RP2350 boot ROM A/B partitions with try-before-you-buy.
     RpBootrom = 3,
+    /// One image slot, updated in place by an updater ([`crate::in_place`]): no trial boot, no revert.
+    InPlace = 4,
 }
 
 /// Write units per record of the bank backend's state log (`chunky_bank`): six flags and two spare.
@@ -126,11 +129,14 @@ pub enum GeometryError {
     Overlap,
     /// DFU is smaller than the backend needs (swap: ACTIVE plus one erase unit).
     DfuTooSmall,
-    /// STATE cannot hold what the backend keeps there (swap: the progress of ACTIVE; bank: header and a record).
+    /// STATE cannot hold what the backend keeps there (swap: the progress of ACTIVE; bank: header and a record; in
+    /// place: the progress record).
     StateTooSmall,
     /// Bank swap: ACTIVE and DFU are not the same span of two banks, or a partition crosses from one bank
     /// into the other.
     BankLayout,
+    /// In place: DFU is not the same region as ACTIVE.
+    InPlaceSlot,
     /// More chunks than a 16-bit index can address.
     TooManyChunks,
     /// A partition crosses flash with another erase size.
@@ -152,13 +158,14 @@ pub struct FlashGeometry {
     pub erase: u32,
     /// Program unit in bytes.
     pub write: u32,
-    /// Boot state of the backend.
+    /// Boot state of the backend; in place the progress record ([`crate::progress`]).
     pub state: Region,
-    /// Version floor counter, written only by the bootloader.
+    /// Version floor counter, written only by the bootloader. In place it may be empty: the device then keeps no
+    /// floor.
     pub floor: Region,
     /// The running image. Read-only for the application.
     pub active: Region,
-    /// Where an update is staged.
+    /// Where an update is written: in place the same region as ACTIVE.
     pub dfu: Region,
 }
 
@@ -181,6 +188,11 @@ impl FlashGeometry {
     /// Bytes of the image the SHA-256 covers: everything but the descriptor at the end.
     pub const fn image_len(&self) -> u32 {
         self.active.len - DESCRIPTOR_LEN as u32
+    }
+
+    /// True when an update is written over the running image (one slot).
+    pub const fn in_place(&self) -> bool {
+        matches!(self.backend, BackendKind::InPlace)
     }
 
     /// Bank backend: the size of one bank. ACTIVE and DFU are the same span of the first and the second bank,
@@ -248,7 +260,8 @@ impl FlashGeometry {
         let parts = [self.state, self.floor, self.active, self.dfu];
         let mut i = 0;
         while i < parts.len() {
-            if parts[i].len == 0 {
+            // In place FLOOR (1) may be empty, and DFU (3) is ACTIVE (2).
+            if parts[i].len == 0 && !(self.in_place() && i == 1) {
                 return Err(GeometryError::EmptyPartition);
             }
             if !parts[i].offset.is_multiple_of(self.erase) || !parts[i].len.is_multiple_of(self.erase) {
@@ -259,7 +272,8 @@ impl FlashGeometry {
             }
             let mut j = i + 1;
             while j < parts.len() {
-                if parts[i].overlaps(&parts[j]) {
+                let one_slot = self.in_place() && i == 2 && j == 3;
+                if !one_slot && parts[i].overlaps(&parts[j]) {
                     return Err(GeometryError::Overlap);
                 }
                 j += 1;
@@ -307,6 +321,14 @@ impl FlashGeometry {
             BackendKind::RpBootrom => {
                 if self.dfu.len < self.active.len {
                     return Err(GeometryError::DfuTooSmall);
+                }
+            }
+            BackendKind::InPlace => {
+                if self.dfu.offset != self.active.offset || self.dfu.len != self.active.len {
+                    return Err(GeometryError::InPlaceSlot);
+                }
+                if record_len(self.blocks(), self.write) > self.state.len as u64 {
+                    return Err(GeometryError::StateTooSmall);
                 }
             }
         }
@@ -423,6 +445,7 @@ pub(crate) const fn fail(error: GeometryError) -> ! {
                 "chunky geometry: bank swap needs ACTIVE and DFU at the same place in two banks, no partition across both"
             )
         }
+        GeometryError::InPlaceSlot => panic!("chunky geometry: in place, DFU must be the same region as ACTIVE"),
         GeometryError::TooManyChunks => panic!("chunky geometry: more than 65535 chunks; use a bigger chunk"),
         GeometryError::NonUniformErase => {
             panic!("chunky geometry: a partition crosses flash with another erase size (uneven sectors)")
@@ -570,6 +593,70 @@ mod tests {
             change(&mut geometry);
             assert_eq!(geometry.validate(), Err(expected));
         }
+    }
+
+    /// One slot of eight pages behind a record of one page, without a FLOOR.
+    const fn one_slot() -> FlashGeometry {
+        let slot = Region {
+            offset: 4096,
+            len: 8 * 2048,
+        };
+        FlashGeometry {
+            backend: BackendKind::InPlace,
+            floor: Region { offset: 0, len: 0 },
+            active: slot,
+            dfu: slot,
+            ..g0()
+        }
+    }
+
+    #[test]
+    fn in_place_layout_rules() {
+        const GOOD: FlashGeometry = one_slot().checked();
+        assert!(GOOD.in_place());
+        assert_eq!(GOOD.chunks(), 8);
+
+        type Change = fn(&mut FlashGeometry);
+        let cases: [(Change, GeometryError); 6] = [
+            (|g| g.dfu.offset += 2048, GeometryError::InPlaceSlot),
+            (|g| g.dfu.len -= 2048, GeometryError::InPlaceSlot),
+            (|g| g.state.offset = 4096, GeometryError::Overlap),
+            (|g| g.state.len = 0, GeometryError::EmptyPartition),
+            // A floor is allowed, and then held to the rules of a partition.
+            (
+                |g| {
+                    g.floor = Region {
+                        offset: 6144,
+                        len: 2048,
+                    }
+                },
+                GeometryError::Overlap,
+            ),
+            // 238 pages need 152 + 238 * 8 = 2056 bytes of record, 8 more than a page.
+            (
+                |g| {
+                    g.active.len = 238 * 2048;
+                    g.dfu = g.active;
+                },
+                GeometryError::StateTooSmall,
+            ),
+        ];
+        for (change, expected) in cases {
+            let mut geometry = one_slot();
+            change(&mut geometry);
+            assert_eq!(geometry.validate(), Err(expected));
+        }
+        let mut most = one_slot();
+        most.active.len = 237 * 2048;
+        most.dfu = most.active;
+        assert_eq!(most.validate(), Ok(()));
+        // An empty FLOOR and one slot are for this backend only.
+        let mut swap = g0();
+        swap.floor.len = 0;
+        assert_eq!(swap.validate(), Err(GeometryError::EmptyPartition));
+        swap = g0();
+        swap.dfu = swap.active;
+        assert_eq!(swap.validate(), Err(GeometryError::Overlap));
     }
 
     #[test]

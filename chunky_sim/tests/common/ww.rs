@@ -104,7 +104,12 @@ pub fn read_manifest<M: FlashModel, B: Backend<M>>(
         Ok(states)
     };
     let active = slot_states(Slot::Active)?;
-    let dfu = slot_states(Slot::Inactive)?;
+    // In place both halves are the one slot.
+    let dfu = if world.geometry.in_place() {
+        active.clone()
+    } else {
+        slot_states(Slot::Inactive)?
+    };
     Ok(Manifest {
         header: manifest_header(&world.geometry, world.signer.trust().scheme()),
         active,
