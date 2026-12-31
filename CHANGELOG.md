@@ -5,6 +5,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.13.0] - 2027-01-01
+
 ### Added
 
 - The feature `in-place-only` leaves two-slot layouts out of a bootloader with one slot, for less flash (BOOT-6).
