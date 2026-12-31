@@ -94,7 +94,11 @@ fn damage_record<M: FlashModel>(device: &Device<M, InPlace>, seed: u64) {
     for i in 0..=(seed % 3) as usize {
         let pick = u16::from_le_bytes([picks[2 * i], picks[2 * i + 1]]) as usize;
         // Every fourth time the header is hit for certain.
-        let unit = if seed % 4 == 0 && i == 0 { 0 } else { pick % units };
+        let unit = if seed.is_multiple_of(4) && i == 0 {
+            0
+        } else {
+            pick % units
+        };
         let at = base + unit * M::UNIT;
         let mut flash = device.flash.borrow_mut();
         if M::RULE.ecc() {
@@ -202,7 +206,13 @@ fn sweep<M: FlashModel>(chunk: u32, blocks: u32, damage: bool) {
             skipped_blocks += host.skipped_blocks;
         }
     }
-    assert!(skipped_blocks > 0, "no cut was ever resumed behind a finished block");
+    let record = record_len(world.geometry.blocks(), world.geometry.write) as usize;
+    if damage && record <= M::UNIT {
+        // The whole record is one program page (RP2350), so any damage takes the header with it.
+        assert_eq!(skipped_blocks, 0, "a damaged header was used");
+    } else {
+        assert!(skipped_blocks > 0, "no cut was ever resumed behind a finished block");
+    }
 }
 
 macro_rules! sweeps {
@@ -473,7 +483,6 @@ fn the_node_resumes_without_a_running_image() {
         assert_eq!(node.finish(), Ok(ww_dfu::BootState::Confirmed));
         assert_eq!(node.finish(), Ok(ww_dfu::BootState::Confirmed), "a lost reply");
         assert_eq!(node.node().app.map(|app| app.version.0), Some(2));
-        drop(node);
         assert!(matches!(device.boot(), Ok(BootOutcome::Run { image }) if image.version == 2));
     }
 }
@@ -487,7 +496,7 @@ fn the_node_forgets_the_image_with_the_first_erase() {
     let encoded = plan.encode();
     let mut word = [0; 32];
     let mut buf = vec![0; chunky_ww::buf_len(&world.geometry)];
-    let mut node = device.node(limits(2048, 1), &mut word[..8], &mut buf).unwrap();
+    let mut node = device.node(limits(1024, 1), &mut word[..8], &mut buf).unwrap();
     assert_eq!(node.node().boot_state, ww_dfu::BootState::Confirmed);
     node.manifest_digest(Slot::Active).unwrap();
     let session = node.begin(Target::Live, split(&encoded).0).unwrap();
@@ -497,7 +506,7 @@ fn the_node_forgets_the_image_with_the_first_erase() {
         Some(1),
         "begin writes nothing"
     );
-    calls(&plan, 2048)[0].send::<G0, InPlace>(&mut node).unwrap();
+    calls(&plan, 1024)[0].send::<G0, InPlace>(&mut node).unwrap();
     let info = node.node();
     assert!(info.app.is_none() && info.manifest_digest.is_none());
     assert_eq!(info.boot_state, ww_dfu::BootState::Updating);
