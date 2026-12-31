@@ -282,7 +282,7 @@ impl<M: FlashModel> Backend<M> for Bank {
 impl<M: FlashModel> Backend<M> for InPlace {
     type Outcome = in_place::BootOutcome;
     type Fault = in_place::BootFault;
-    type UpdaterError = SimError;
+    type UpdaterError = chunky::PartError<SimError>;
     type Updater<'a> = InPlaceUpdater<Part<'a, SimFlash<M>>>;
 
     fn layout(chunk: u32, blocks: u32) -> FlashGeometry {
