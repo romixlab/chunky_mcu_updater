@@ -1,5 +1,6 @@
 //! chunky on WireWeaver, host side: updates a device that serves `ww_dfu` with `chunky_ww` (A/B applied live:
-//! scenario `2C-APP-STEP`, one step per call, or `2C-APP-BULK`, the plan in one stream, [`bulk`]).
+//! scenario `2C-APP-STEP`, one step per call, or `2C-APP-BULK`, the plan in one stream, [`bulk`]; one slot applied live:
+//! `1L-UPD-STEP` and `1L-UPD-BULK`, [`in_place`]).
 //!
 //! [`flash`] does a whole update: [`Node::open`] reads `UpdateNode::node` and finds the layout, [`Node::stage`]
 //! reads the manifest over `Inventory::chunks`, plans with `chunky_server`, sends the steps with up to
@@ -8,6 +9,10 @@
 //! into the trial and reconnects ([`Reconnect`]: by serial number on USB); [`wait_confirmed`] waits for the
 //! device's own confirm, or its revert. Each step is public for tools that want them one at a time; [`Event`]s
 //! feed a progress bar.
+//!
+//! A device of one slot takes another way, [`flash_in_place`], which [`flash`] turns to by itself: the application
+//! reboots into its updater, the updater writes the new image over the old one, and the host waits until the new
+//! application answers. A [`PlanStore`] in [`Options::plans`] lets a new process go on where the last one stopped.
 //!
 //! What the host does when the node disagrees:
 //! - a reply lost (a timeout): `Stage::progress` says where the node is, the host goes on from there; a step sent
@@ -25,11 +30,15 @@
 
 pub mod bulk;
 pub mod client;
+pub mod in_place;
+pub mod plan_store;
 pub mod push;
 pub mod timing;
 pub mod update;
 
 pub use client::Dfu;
+pub use in_place::flash_in_place;
+pub use plan_store::PlanStore;
 pub use timing::{Timeouts, max_erase_time};
 pub use update::{
     BULK_RTT, Delivery, Event, Node, Options, Reconnect, Report, SealFor, UpdateError, check_image, flash,

@@ -43,6 +43,10 @@ difference into a spare partition that the running firmware never depends on.
    The host PoC implements a single-partition variant instead: one 104 KB
    application, updated in place, which trades unroll and revert for the space.
    `DESIGN.md` section 18 has the comparison.
+
+   The device crates support one slot too: the bootloader writes the new image
+   over the old one, and `ww chunky flash` goes on where it stopped after a
+   lost link or a power cut (`chunky_ww_cli/README.md`).
 4. **The bootloader applies the plan and can unroll it.** Apply is journalled
    and resumable, and it never writes outside the inactive partition. So
    abandoning an update is one page erase, with nothing to undo.

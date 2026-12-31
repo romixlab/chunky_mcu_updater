@@ -99,9 +99,20 @@ pub fn calls(plan: &Plan, max_piece: usize) -> Vec<Call<'_>> {
     out
 }
 
+/// How a session of a plan begins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Start {
+    /// From where the node is: its first step, or the open session of this plan.
+    Anew,
+    /// Only where the node goes on from its record of this plan.
+    Kept,
+}
+
 /// Why a push stopped before every step was in.
 #[derive(Debug)]
 pub(crate) enum Stopped {
+    /// [`Start::Kept`], and the node has no record of the plan. Its session is open, at the first step.
+    NotKept,
     /// The node answered something that needs a new manifest and plan (`CUSTOM_NOT_BLANK`, `SourceMismatch`,
     /// `Ecc`).
     Replan(Error),

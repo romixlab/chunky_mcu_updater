@@ -11,8 +11,9 @@ inventory = "0.3"
 chunky_ww_host.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 console = "0.16"
+dirs = "6"
 indicatif = "0.18"
 tokio = { version = "1", features = ["time"] }
 wire_weaver_cli = { git = "https://github.com/vhrdtech/wire_weaver" }
-wire_weaver_client = { git = "https://github.com/vhrdtech/wire_weaver", features = ["hub"] }
+wire_weaver_client = { git = "https://github.com/vhrdtech/wire_weaver", features = ["can", "hub"] }
 ww_dfu = { git = "https://github.com/vhrdtech/ww_stdlib" }

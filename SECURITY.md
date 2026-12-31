@@ -120,6 +120,10 @@ With one slot (`chunky::in_place`, BOOT-6) the updater writes over the image it 
   header, block and counts holds and the counts fit the header, and whatever it says, the whole image is verified at
   the end and on every boot. The check is a hash without a key, so it stops torn and rotten flash, not somebody who can
   write STATE; the worst they reach is an update that fails once and starts over.
+- **The plan kept on the host** (`chunky_ww_host::PlanStore`, the user's cache directory) is not trusted either. It is
+  read up to the longest plan of the layout, its descriptor must be the image's, and every WRITE must hold the image's
+  bytes. It holds firmware content, as the image file does, and no key. Whoever can change it can only make an update
+  slower: the device verifies the whole image.
 - **The floor.** A layout with a FLOOR partition keeps the rules below, and a verified image raises the floor at the
   next boot, because valid is confirmed. A layout without one (`Profile::InPlace`, the STM32G0B1CE preset) has no
   stored floor: once the first ERASE ran and the device reset, any image that the seal accepts is installed, an older

@@ -8,8 +8,8 @@ use chunky_ww_host::chunky::chips::PRESETS;
 use chunky_ww_host::chunky::geometry::FlashGeometry;
 use chunky_ww_host::chunky_server::{self, Signer, keys};
 use chunky_ww_host::{
-    Delivery, Dfu, Event, Node, Options, Reconnect, SealFor, UpdateError, check_image, reboot_into_trial,
-    seal_for_node, wait_confirmed,
+    Delivery, Dfu, Event, Node, Options, PlanStore, Reconnect, SealFor, UpdateError, check_image, flash_in_place,
+    reboot_into_trial, seal_for_node, wait_confirmed,
 };
 use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
 use clap::{Args, Subcommand, ValueEnum, ValueHint};
@@ -19,7 +19,9 @@ use wire_weaver_cli::plugin::{Selection, escape, take_exclusive};
 use wire_weaver_client::follow::{Follow, UsbBus};
 use wire_weaver_client::ww_client_server::ErrorKindOwned;
 use wire_weaver_client::{CallError, ClientConfig, ClientMeta, DynClient, Error};
-use ww_dfu::{BootState, BootTarget, NodeInfoOwned, Outcome, Profile, Seal};
+use ww_dfu::{BootState, BootTarget, NodeInfoOwned, Outcome, Profile, Role, Seal};
+
+use crate::can_reconnect::CanReconnect;
 
 /// What `ww-chunky` and `ww chunky` do.
 #[derive(Subcommand)]
@@ -43,7 +45,13 @@ pub enum Command {
     /// trial and waits until the new firmware confirms itself, or the device reverts to the old one. An ELF or a raw
     /// binary is sealed for the device first: its product, its seal scheme, the next version.
     ///
+    /// A device with one slot reboots into its bootloader, which writes the new firmware over the old one: no trial
+    /// and no way back. When that is interrupted, the device waits in its bootloader, and the same command goes on
+    /// from where it stopped.
+    ///
     /// Example: ww dfu flash target/thumbv7em-none-eabihf/release/b135_fw -s 0B135A01
+    ///
+    /// Example over CAN: ww --can can0:16 dfu flash target/thumbv6m-none-eabi/release/b129_fw
     Flash(FlashArgs),
 
     /// Show what the device reports about updates: firmware, version, boot state, last update
@@ -68,7 +76,7 @@ pub struct FlashArgs {
     #[arg(long, value_parser = parse_version)]
     fw_version: Option<u32>,
 
-    /// Product id; default the device's (another one is refused)
+    /// Product id; default the device's (another one is refused). Needed for a device without a valid firmware
     #[arg(long)]
     product: Option<u32>,
 
@@ -96,7 +104,7 @@ pub struct FlashArgs {
     #[arg(long, value_enum, default_value_t = Send::Auto)]
     send: Send,
 
-    /// Stop after staging: no reboot, no trial (`ww dfu reboot --into app` starts it)
+    /// Stop after staging: no reboot, no trial (`ww dfu reboot --into app` starts it). Two slots only
     #[arg(long)]
     no_reboot: bool,
 }
@@ -339,49 +347,31 @@ async fn flash(args: FlashArgs, device: DynClient, selection: &Selection, meta: 
             .expect("clap accepted only preset names")
             .1
     });
-    let mut node = match Node::open(&device, geometry, None).await {
+    let node = match Node::open(&device, geometry, None).await {
         Err(UpdateError::UnknownGeometry(id)) => {
             bail!("the device's flash layout {id:#010x} is not a chip preset this ww knows: pass --chip")
         }
         node => node?,
     };
     print_node(&node.info);
-    if !node.info.offers.stage {
+    let one_slot = node.info.profile == Profile::InPlace;
+    if !one_slot && !node.info.offers.stage {
         return Err(UpdateError::NoStage {
             profile: node.info.profile,
         }
         .into());
     }
-    let sealed = !bytes.starts_with(ELF_MAGIC) && check_image(&bytes, &node.info, &node.geometry).is_ok();
-    let image = if sealed {
-        bytes
-    } else {
-        let payload = if bytes.starts_with(ELF_MAGIC) {
-            chunky_server::payload_from_elf(&bytes, &node.geometry)?
-        } else {
-            bytes
-        };
-        let signer = match (&args.key, args.unsigned, node.info.seal) {
-            (Some(key), _, _) => Signer::from_seed(&keys::read_seed(key)?),
-            (None, true, _) | (None, false, Seal::Unsigned) => Signer::Unsigned,
-            (None, false, Seal::Ed25519) => {
-                bail!("the device checks Ed25519 signatures: give the release key with --key")
-            }
-        };
-        if args.fw_version.is_none() {
-            eprintln!(
-                "{} no --fw-version: sealed as {}, the running version + 1",
-                style("note").yellow(),
-                version(node.info.app.map_or(0, |app| app.version.0).wrapping_add(1))
-            );
-        }
-        let meta = SealFor {
-            product_id: args.product,
-            version: args.fw_version,
-            security_counter: args.counter,
-        };
-        seal_for_node(&payload, &node.info, &node.geometry, meta, &signer)?
+    if one_slot && args.no_reboot {
+        bail!("--no-reboot: the device has one slot, there is no trial to hold back")
+    }
+    let options = Options {
+        geometry: Some(node.geometry),
+        in_flight: args.in_flight,
+        delivery: args.send.into(),
+        plans: plan_store(),
+        ..Options::default()
     };
+    let image = sealed_image(&args, bytes, &node, options.plans.as_ref())?;
     let info = check_image(&image, &node.info, &node.geometry)?;
     eprintln!(
         "{} version {}, {} KB for {}",
@@ -390,16 +380,117 @@ async fn flash(args: FlashArgs, device: DynClient, selection: &Selection, meta: 
         image.len() / 1024,
         preset_name(node.info.geometry.0).unwrap_or("this layout")
     );
-
-    let options = Options {
-        geometry: Some(node.geometry),
-        in_flight: args.in_flight,
-        delivery: args.send.into(),
-        ..Options::default()
+    let update = Update {
+        image,
+        version: info.version,
+        options,
+        started: Instant::now(),
     };
-    let started = Instant::now();
+    if one_slot {
+        flash_one_slot(update, node, device, selection, meta).await
+    } else {
+        flash_two_slots(update, args.no_reboot, node, device, selection, meta).await
+    }
+}
+
+/// Where the plans of interrupted updates in one slot are kept: the user's cache folder, if there is one.
+fn plan_store() -> Option<PlanStore> {
+    dirs::cache_dir().map(|dir| PlanStore::new(dir.join("chunky").join("plans")))
+}
+
+/// The image to flash: `bytes` as they are when they are sealed for the device, else the payload in them, sealed.
+fn sealed_image(args: &FlashArgs, bytes: Vec<u8>, node: &Node, plans: Option<&PlanStore>) -> Result<Vec<u8>> {
+    let is_elf = bytes.starts_with(ELF_MAGIC);
+    if !is_elf && check_image(&bytes, &node.info, &node.geometry).is_ok() {
+        return Ok(bytes);
+    }
+    let payload = if is_elf {
+        chunky_server::payload_from_elf(&bytes, &node.geometry)?
+    } else {
+        bytes
+    };
+    let signer = match (&args.key, args.unsigned, node.info.seal) {
+        (Some(key), _, _) => Signer::from_seed(&keys::read_seed(key)?),
+        (None, true, _) | (None, false, Seal::Unsigned) => Signer::Unsigned,
+        (None, false, Seal::Ed25519) => {
+            bail!("the device checks Ed25519 signatures: give the release key with --key")
+        }
+    };
+    let meta = SealFor {
+        product_id: args.product,
+        version: args.fw_version,
+        security_counter: args.counter,
+    };
+    // in its updater the device does not know what an interrupted update was sealed as
+    if node.info.role != Role::App
+        && let Some(image) = plans.and_then(|plans| plans.unfinished(&payload, &node.geometry, meta, &signer))
+    {
+        eprintln!(
+            "{} this firmware was being flashed: going on with it",
+            style("note").yellow()
+        );
+        return Ok(image);
+    }
+    if node.info.app.is_none() && args.product.is_none() {
+        bail!("the device has no valid firmware, so it does not tell which product it is: give --product")
+    }
+    if args.fw_version.is_none() {
+        eprintln!(
+            "{} no --fw-version: sealed as {}, the running version + 1",
+            style("note").yellow(),
+            version(node.info.app.map_or(0, |app| app.version.0).wrapping_add(1))
+        );
+    }
+    Ok(seal_for_node(&payload, &node.info, &node.geometry, meta, &signer)?)
+}
+
+/// What `flash` is about to do.
+struct Update {
+    image: Vec<u8>,
+    version: u32,
+    options: Options,
+    started: Instant,
+}
+
+/// One slot: the bootloader writes the new firmware over the old one and starts it.
+async fn flash_one_slot(
+    update: Update,
+    node: Node,
+    device: DynClient,
+    selection: &Selection,
+    meta: &ClientMeta,
+) -> Result<()> {
+    let mut reconnect = SameDevice::new(selection, meta).await?;
     let mut ui = Ui::default();
-    let report = node.stage(&image, &options, &mut |e| ui.on(e)).await;
+    let report = flash_in_place(node, device, &mut reconnect, &update.image, &update.options, &mut |e| {
+        ui.on(e)
+    })
+    .await;
+    ui.done();
+    let s = report?.stats;
+    println!(
+        "{} {} runs, {:.1?} in all: {} KB over the wire for a {} KB image",
+        style("✔").green(),
+        version(update.version),
+        update.started.elapsed(),
+        s.wire_bytes.div_ceil(1024),
+        s.image_bytes / 1024
+    );
+    Ok(())
+}
+
+/// Two slots: stage, reboot into the trial, wait for the confirm.
+async fn flash_two_slots(
+    update: Update,
+    no_reboot: bool,
+    mut node: Node,
+    device: DynClient,
+    selection: &Selection,
+    meta: &ClientMeta,
+) -> Result<()> {
+    let started = update.started;
+    let mut ui = Ui::default();
+    let report = node.stage(&update.image, &update.options, &mut |e| ui.on(e)).await;
     ui.done();
     let report = report?;
     let s = report.stats;
@@ -414,11 +505,11 @@ async fn flash(args: FlashArgs, device: DynClient, selection: &Selection, meta: 
             n => format!(", planned {n} times"),
         }
     );
-    if args.no_reboot {
+    if no_reboot {
         println!("staged: `ww dfu reboot --into app` starts the trial");
         return Ok(());
     }
-    let mut reconnect = UsbReconnect::new(selection, meta).await;
+    let mut reconnect = SameDevice::new(selection, meta).await?;
     drop(device);
     let back = reboot_into_trial(node, &mut reconnect, &mut |e| ui.on(e)).await;
     let (node, device) = back.inspect_err(|_| ui.done())?;
@@ -430,11 +521,11 @@ async fn flash(args: FlashArgs, device: DynClient, selection: &Selection, meta: 
     ui.done();
     let (node, _device) = done?;
     let n = &node.info;
-    if n.boot_state == BootState::Confirmed && n.app.map(|app| app.version.0) == Some(info.version) {
+    if n.boot_state == BootState::Confirmed && n.app.map(|app| app.version.0) == Some(update.version) {
         println!(
             "{} {} runs and confirmed itself, {:.1?} in all",
             style("✔").green(),
-            version(info.version),
+            version(update.version),
             started.elapsed()
         );
         return Ok(());
@@ -536,7 +627,38 @@ impl Ui {
                 );
             }
             Event::WaitingForConfirm => self.spin("waiting for the firmware to confirm itself".into()),
+            Event::EnteringUpdater => self.spin("rebooting into the bootloader".into()),
+            Event::LinkLost => {
+                self.done();
+                eprintln!("{} the link was lost: connecting again", style("link").yellow());
+            }
+            Event::Starting => self.spin("starting the new firmware".into()),
             Event::Node(_) | Event::KnownActive => {}
+        }
+    }
+}
+
+/// Finds the device again, the way it was selected: by unique id on a CAN bus, else as [`UsbReconnect`] does.
+enum SameDevice {
+    Usb(UsbReconnect),
+    Can(CanReconnect),
+}
+
+impl SameDevice {
+    /// While the device still answers.
+    async fn new(selection: &Selection, meta: &ClientMeta) -> Result<Self> {
+        Ok(match CanReconnect::new(selection, meta).await? {
+            Some(can) => SameDevice::Can(can),
+            None => SameDevice::Usb(UsbReconnect::new(selection, meta).await),
+        })
+    }
+}
+
+impl Reconnect for SameDevice {
+    async fn reconnect(&mut self, timeout: Duration) -> Result<DynClient, String> {
+        match self {
+            SameDevice::Usb(usb) => usb.reconnect(timeout).await,
+            SameDevice::Can(can) => can.reconnect(timeout).await,
         }
     }
 }

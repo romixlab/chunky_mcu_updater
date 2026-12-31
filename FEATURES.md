@@ -192,9 +192,9 @@ Design: [SECURITY.md](SECURITY.md).
   plan header and one write-once flag per finished block, one erase per plan; after a cut `begin` answers the ERASE to
   go on from, and without a readable record the host reads the manifest again. COPY and a WRITE into a block that the
   plan did not erase are refused. Preset STM32G0B1CE (64 KB bootloader, 438 KB slot). `chunky_ww` starts without a
-  valid image. Written with its sweeps (`chunky_sim/tests/in_place.rs`), not yet compiled or run. Open: the host side
-  (`chunky_ww_host` reads two slots and waits for `Staged`), a firmware, a plan stored on the device (SPEC §8.2), COPY
-  from later blocks.
+  valid image. Written with its sweeps (`chunky_sim/tests/in_place.rs`), not yet compiled or run. Host side:
+  `chunky_ww_host::flash_in_place` (NET-2). Open: a firmware, a plan stored on the device (SPEC §8.2), COPY from later
+  blocks.
 - 💡 **BOOT-7 factory-restore** — a signed image linked for ACTIVE in a slot of its own, copied in by the
   bootloader as the last resort, and a COPY source for deltas. The layout slot exists (GEO-2, `Board::factory`,
   with every profile; per bank with bank swap) and fails the build where it does not fit; nothing reads or
@@ -249,6 +249,13 @@ Design: [SECURITY.md](SECURITY.md).
   `ww-chunky` binary over it; wire_weaver's `ww dfu status/confirm/revert` (CLT-33). Open: the version
   from the ELF (ww_firmware_info's summary is not in the ELF as data), the known-ACTIVE digest shortcut
   unused by `stage`, measuring on the B135 (erase stall, swap time).
+  One slot (BOOT-6): `flash` turns to `flash_in_place`. It reboots the application into its updater, finds the device
+  again, sends the plan, and waits for the application with the new version. After a lost link or a power cut it goes
+  on with the plan at hand, from the ERASE that `begin` answers. `PlanStore` keeps the plan on disk under the hash of
+  the image, for a new host process; the manifest is read again only when the plan or the device's record is missing.
+  On a CAN bus (`--can BUS:NODE`) the CLI follows the device by its unique id (`can_reconnect.rs`). Tests with paused
+  time on the simulated B129A (`tests/one_slot`). Written, not yet compiled or run. Open: a test of `can_reconnect.rs`
+  on a simulated bus, a run on hardware.
 - ✅ **NET-3 ww-dfu-bulk** — the plan in one stream, for links where a round trip costs seconds (LoRa, LTE-M,
   CAN): `ww_dfu`'s `StageBulk` (scenario `2C-APP-BULK`) and the `Stage::event` stream. Device: `ChunkyNode`
   serves `begin_bulk` and the `plan` segments on the same session as `Stage`; `chunky::StepStream` frames the

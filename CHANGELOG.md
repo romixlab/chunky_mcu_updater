@@ -13,12 +13,17 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - Backend number 4, one slot in place, in the manifest header and the geometry id (GEO-1).
 - The planner plans in place without COPY and erases every block it programs (SRV-1).
 - `payload_from_elf` refuses code behind the flash bank border on in-place STM32G0B1 presets (SRV-28).
+- `flash` updates a device with one slot through its bootloader, resuming after a lost link or power cut (NET-2, BOOT-6).
+- `PlanStore` keeps the plan of an update in place, so a new host process goes on without the manifest (NET-2).
+- `ww chunky flash --can BUS:NODE` finds the device again by its unique id after a reset (NET-2).
 - `Plan::decode` reads an encoded plan back and checks it (SRV-1).
 - `delta-count` measures changed flash pages between firmware builds; results in `bench/results` (DEV-2).
 
 ### Changed
 
 - Built on wire_weaver 0.33.0 and ww_stdlib 0.36.0 (`ww_dfu` 0.3).
+- `UpdateError::Waiting` says that the device waits in its bootloader and that the same command goes on (NET-2).
+- `ww chunky flash` asks for `--product` when the device has no valid firmware (NET-2).
 - `ChunkyNode` starts without a valid image in place, and `running()` returns an `Option` (NET-1).
 - `Applier::keep_progress` is called before and after each step in place (BOOT-6).
 

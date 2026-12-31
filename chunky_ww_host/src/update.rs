@@ -1,5 +1,5 @@
 //! A whole update of a chunky node: what the node is, what it holds, the plan, the steps, the image check, the
-//! reboot into the trial and the device's own confirm.
+//! reboot into the trial and the device's own confirm. A node of one slot takes the way of [`crate::in_place`].
 
 use std::future::Future;
 use std::time::Duration;
@@ -27,7 +27,9 @@ use ww_si::{Fixed, Index};
 
 use crate::bulk::push_bulk;
 use crate::client::Dfu;
-use crate::push::{self, Counts, Stopped, calls};
+use crate::in_place::flash_in_place;
+use crate::plan_store::PlanStore;
+use crate::push::{self, Counts, Start, Stopped, calls};
 use crate::timing::Timeouts;
 
 /// Why an update did not end with the new image running.
@@ -94,10 +96,29 @@ pub enum UpdateError {
         /// The state at the end.
         state: BootState,
     },
+    /// The update of a device with one slot stopped half way. The device does not run its application until an update
+    /// finishes; it keeps its place, and so does the host with [`Options::plans`].
+    #[error(
+        "{0}. The device now waits in its bootloader and does not run its application. Run the same command again: it goes on from where it stopped"
+    )]
+    Waiting(Box<UpdateError>),
 }
 
 impl UpdateError {
-    fn call(call: &'static str) -> impl Fn(CallError<Error>) -> UpdateError {
+    /// The link failed or lost too much: the same update may go on over a new connection.
+    pub(crate) fn is_link_lost(&self) -> bool {
+        matches!(
+            self,
+            UpdateError::Link(
+                ClientError::Timeout
+                    | ClientError::Disconnected
+                    | ClientError::EventLoopNotRunning
+                    | ClientError::RxDispatcherNotRunning
+            ) | UpdateError::Lost(_)
+        )
+    }
+
+    pub(crate) fn call(call: &'static str) -> impl Fn(CallError<Error>) -> UpdateError {
         move |e| match e {
             CallError::Device(error) => UpdateError::Refused { call, error },
             CallError::Common(error) => UpdateError::Common { call, error },
@@ -107,12 +128,29 @@ impl UpdateError {
     }
 }
 
+impl From<Stopped> for UpdateError {
+    fn from(stopped: Stopped) -> Self {
+        let call = "a step";
+        match stopped {
+            Stopped::Replan(error) | Stopped::Device(error) => UpdateError::Refused { call, error },
+            Stopped::NotKept => UpdateError::Refused {
+                call: "a kept plan",
+                error: Error::NoSession,
+            },
+            Stopped::Common(error) => UpdateError::Common { call, error },
+            Stopped::Lost(n) => UpdateError::Lost(n),
+            Stopped::Client(e) => UpdateError::Link(e),
+            Stopped::Unimplemented => UpdateError::Unimplemented("ww_dfu::Stage".into()),
+        }
+    }
+}
+
 /// What happened, for a progress bar and a log. Nothing in here is needed to drive the update.
 #[derive(Clone, Debug)]
 pub enum Event<'a> {
     /// The node, as `UpdateNode::node` reports it.
     Node(&'a NodeInfoOwned),
-    /// Chunk states read, of both slots.
+    /// Chunk states read, of every slot.
     Inventory {
         /// Read so far.
         done: u32,
@@ -154,6 +192,12 @@ pub enum Event<'a> {
     Back(&'a NodeInfoOwned),
     /// The host waits for the device's own confirm.
     WaitingForConfirm,
+    /// One slot: the application was asked to reboot into the updater.
+    EnteringUpdater,
+    /// One slot: the link was lost, the host connects again and goes on.
+    LinkLost,
+    /// One slot: the new image is in and checked, the device was asked to start it.
+    Starting,
 }
 
 /// How the host updates.
@@ -173,6 +217,29 @@ pub struct Options {
     pub max_lost: Option<u32>,
     /// How the plan travels.
     pub delivery: Delivery,
+    /// Where the plan of an update in place is kept, for a host process that goes on after this one stopped. `None`:
+    /// the plan lives as long as the call.
+    pub plans: Option<PlanStore>,
+}
+
+impl Options {
+    pub(crate) fn max_replans(&self) -> u32 {
+        self.max_replans.unwrap_or(3)
+    }
+
+    pub(crate) fn max_lost(&self) -> u32 {
+        self.max_lost.unwrap_or(8)
+    }
+}
+
+/// How the host sends to one node ([`Node::sending`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Sending {
+    /// The plan goes in one stream.
+    bulk: bool,
+    in_flight: u8,
+    max_piece: usize,
+    pub(crate) max_lost: u32,
 }
 
 /// How the plan travels to the node.
@@ -312,8 +379,9 @@ impl Report {
     }
 }
 
-/// Reconnects to the same device after it reset: by serial number on USB, by address on a network, by path in
-/// process. The device may take a while; `timeout` is how long the host waits in all.
+/// Reconnects to the same device after it reset or its link was lost: by serial number on USB, by unique id on a CAN
+/// bus (its node id may differ in the bootloader), by address on a network, by path in process. The device may take a
+/// while; `timeout` is how long the host waits in all.
 pub trait Reconnect {
     /// The device, connected again.
     fn reconnect(&mut self, timeout: Duration) -> impl Future<Output = Result<DynClient, String>>;
@@ -501,7 +569,8 @@ impl Node {
     }
 
     /// The node's manifest: both slots over `Inventory::chunks`, or only DFU when the node's ACTIVE digest is that
-    /// of `known_active` (the chunks of an image the host has, e.g. the release it planned the last update for).
+    /// of `known_active` (the chunks of an image the host has, e.g. the release it planned the last update for). A
+    /// node of one slot is read once, and the slot is both halves of the manifest.
     pub async fn read_manifest(
         &mut self,
         known_active: Option<&[ManifestChunk]>,
@@ -514,7 +583,9 @@ impl Node {
                 .manifest_digest
                 .is_some_and(|d| d == slot_digest(&header, states.iter().copied()))
         });
-        let total = if known.is_some() { chunks } else { 2 * chunks };
+        let in_place = self.geometry.in_place();
+        let slots = u32::from(known.is_none()) + u32::from(!in_place);
+        let total = slots * chunks;
         let mut done = 0;
         let active = match known {
             Some(states) => {
@@ -529,6 +600,13 @@ impl Node {
                 .await?
             }
         };
+        if in_place {
+            return Ok(Manifest {
+                header,
+                dfu: active.clone(),
+                active,
+            });
+        }
         let dfu = self
             .read_slot(Slot::Inactive, &mut |n| {
                 done += n;
@@ -545,8 +623,31 @@ impl Node {
             .map_err(UpdateError::Link)
     }
 
+    /// How to send to this node: its limits and the options. One round trip.
+    pub(crate) async fn sending(&mut self, options: &Options) -> Result<Sending, UpdateError> {
+        let asked = tokio::time::Instant::now();
+        let limits = self.limits().await?;
+        let rtt = asked.elapsed();
+        let bulk = self.info.offers.stage_bulk
+            && match options.delivery {
+                Delivery::Auto => rtt >= BULK_RTT,
+                Delivery::Steps => false,
+                Delivery::Bulk => true,
+            };
+        Ok(Sending {
+            bulk,
+            in_flight: options
+                .in_flight
+                .map_or(limits.in_flight.get(), |n| n.min(limits.in_flight.get()))
+                .max(1),
+            max_piece: usize::from(limits.max_piece.get()).clamp(1, usize::from(ww_dfu::MAX_PIECE_LEN.get())),
+            max_lost: options.max_lost(),
+        })
+    }
+
     /// Puts `image` (sealed, as long as ACTIVE) into DFU and stages it: plan against what the node holds, send the
-    /// steps, verify. Plans again when the node finds its manifest changed under the plan.
+    /// steps, verify. Plans again when the node finds its manifest changed under the plan. For a node of two slots:
+    /// one of one slot answers `Unsupported`, [`flash_in_place`] updates it.
     pub async fn stage(
         &mut self,
         image: &[u8],
@@ -558,25 +659,17 @@ impl Node {
                 profile: self.info.profile,
             });
         }
+        if self.geometry.in_place() {
+            return Err(UpdateError::Refused {
+                call: "staging a second slot",
+                error: Error::Unsupported,
+            });
+        }
         check_image(image, &self.info, &self.geometry)?;
         let mut store = MemStore::default();
         let release = Release::add(image, &self.geometry, &mut store)?;
-        let asked = tokio::time::Instant::now();
-        let limits = self.limits().await?;
-        let rtt = asked.elapsed();
-        let bulk = self.info.offers.stage_bulk
-            && match options.delivery {
-                Delivery::Auto => rtt >= BULK_RTT,
-                Delivery::Steps => false,
-                Delivery::Bulk => true,
-            };
-        let in_flight = options
-            .in_flight
-            .map_or(limits.in_flight.get(), |n| n.min(limits.in_flight.get()))
-            .max(1);
-        let max_piece = usize::from(limits.max_piece.get()).clamp(1, usize::from(ww_dfu::MAX_PIECE_LEN.get()));
-        let max_replans = options.max_replans.unwrap_or(3);
-        let max_lost = options.max_lost.unwrap_or(8);
+        let sending = self.sending(options).await?;
+        let max_replans = options.max_replans();
         let mut counts = Counts::default();
         let mut plans = 0;
         loop {
@@ -588,26 +681,10 @@ impl Node {
                 steps: plan.steps.len() as u32,
                 attempt: plans,
             });
-            let encoded = plan.encode();
-            let pushed = if bulk {
-                let (header, body) = encoded.split_at(PLAN_HEADER_LEN.min(encoded.len()));
-                push_bulk(
-                    &self.dfu.bulk,
-                    &self.dfu.stage,
-                    header,
-                    body,
-                    max_piece,
-                    &self.timeouts,
-                    max_lost,
-                    &mut counts,
-                    progress,
-                )
-                .await
-            } else {
-                self.push_steps(&plan, &encoded, max_piece, in_flight, max_lost, &mut counts, progress)
-                    .await?
-            };
-            match pushed {
+            match self
+                .send_plan(&plan, Start::Anew, &sending, &mut counts, progress)
+                .await?
+            {
                 Ok(()) => {}
                 Err(Stopped::Replan(error)) => {
                     if plans > max_replans {
@@ -617,25 +694,16 @@ impl Node {
                     self.abort().await?;
                     continue;
                 }
-                Err(Stopped::Device(error)) => return Err(UpdateError::Refused { call: "a step", error }),
-                Err(Stopped::Common(error)) => return Err(UpdateError::Common { call: "a step", error }),
-                Err(Stopped::Lost(n)) => return Err(UpdateError::Lost(n)),
-                Err(Stopped::Client(e)) => return Err(UpdateError::Link(e)),
-                Err(Stopped::Unimplemented) => return Err(UpdateError::Unimplemented("ww_dfu::Stage".into())),
+                Err(stopped) => return Err(stopped.into()),
             }
             progress(Event::Verifying);
-            let mut lost = 0;
-            let state = loop {
-                match self.dfu.stage.finish().with_timeout(self.timeouts.finish).call().await {
-                    Ok(state) => break state,
-                    // a resent finish answers the staged state again
-                    Err(CallError::Client(ClientError::Timeout)) if lost < max_lost => lost += 1,
-                    Err(CallError::Device(e @ Error::VerifyFailed)) if plans <= max_replans => {
-                        progress(Event::Replanning(e));
-                        break BootState::Confirmed;
-                    }
-                    Err(e) => return Err(UpdateError::call("Stage::finish")(e)),
+            let state = match self.finish(sending.max_lost).await {
+                Ok(state) => state,
+                Err(CallError::Device(e @ Error::VerifyFailed)) if plans <= max_replans => {
+                    progress(Event::Replanning(e));
+                    BootState::Confirmed
                 }
+                Err(e) => return Err(UpdateError::call("Stage::finish")(e)),
             };
             if state != BootState::Staged {
                 // the image did not verify: DFU holds something else than the plan said, read it again
@@ -652,20 +720,58 @@ impl Node {
         }
     }
 
-    /// Sends `plan` one step per call: `Stage::begin` with its header (resuming the node's session of it), then
-    /// the calls from the step the node is at.
-    #[allow(clippy::too_many_arguments)]
-    async fn push_steps(
+    /// `Stage::finish`, through up to `max_lost` lost replies: a resent finish answers the state again.
+    pub(crate) async fn finish(&mut self, max_lost: u32) -> Result<BootState, CallError<Error>> {
+        let mut lost = 0;
+        loop {
+            match self.dfu.stage.finish().with_timeout(self.timeouts.finish).call().await {
+                Err(CallError::Client(ClientError::Timeout)) if lost < max_lost => lost += 1,
+                answer => return answer,
+            }
+        }
+    }
+
+    /// Sends `plan`, in one stream or step by step.
+    pub(crate) async fn send_plan(
         &mut self,
         plan: &Plan,
-        encoded: &[u8],
-        max_piece: usize,
-        in_flight: u8,
-        max_lost: u32,
+        start: Start,
+        sending: &Sending,
         counts: &mut Counts,
         progress: &mut dyn FnMut(Event<'_>),
     ) -> Result<Result<(), Stopped>, UpdateError> {
-        let header = MaxLen::new(encoded[..PLAN_HEADER_LEN].to_vec()).expect("a plan header fits MAX_HEADER_LEN");
+        let encoded = plan.encode();
+        let (header, body) = encoded.split_at(PLAN_HEADER_LEN);
+        if !sending.bulk {
+            return self.push_steps(plan, header, start, sending, counts, progress).await;
+        }
+        Ok(push_bulk(
+            &self.dfu.bulk,
+            &self.dfu.stage,
+            header,
+            body,
+            start,
+            sending.max_piece,
+            &self.timeouts,
+            sending.max_lost,
+            counts,
+            progress,
+        )
+        .await)
+    }
+
+    /// Sends `plan` one step per call: `Stage::begin` with its header (resuming the node's session of it), then
+    /// the calls from the step the node is at.
+    async fn push_steps(
+        &mut self,
+        plan: &Plan,
+        header: &[u8],
+        start: Start,
+        sending: &Sending,
+        counts: &mut Counts,
+        progress: &mut dyn FnMut(Event<'_>),
+    ) -> Result<Result<(), Stopped>, UpdateError> {
+        let header = MaxLen::new(header.to_vec()).expect("a plan header fits MAX_HEADER_LEN");
         let session = loop {
             match self
                 .dfu
@@ -681,7 +787,10 @@ impl Node {
                 Err(e) => return Err(UpdateError::call("Stage::begin")(e)),
             }
         };
-        let calls = calls(plan, max_piece);
+        if start == Start::Kept && !session.resumed {
+            return Ok(Err(Stopped::NotKept));
+        }
+        let calls = calls(plan, sending.max_piece);
         let start = calls
             .iter()
             .position(|c| c.index() >= session.resume_step.get())
@@ -699,9 +808,9 @@ impl Node {
             &mut self.dfu.stage,
             &calls,
             start,
-            in_flight as usize,
+            sending.in_flight as usize,
             &self.timeouts,
-            max_lost,
+            sending.max_lost,
             counts,
             &mut |i| {
                 // a resend of a call already counted moves nothing
@@ -715,7 +824,7 @@ impl Node {
         .await)
     }
 
-    async fn abort(&mut self) -> Result<(), UpdateError> {
+    pub(crate) async fn abort(&mut self) -> Result<(), UpdateError> {
         self.dfu
             .stage
             .abort()
@@ -791,7 +900,8 @@ pub async fn wait_confirmed(
     }
 }
 
-/// The whole update: stage `image` (sealed for the node), reboot into the trial, wait for the device's confirm.
+/// The whole update: stage `image` (sealed for the node), reboot into the trial, wait for the device's confirm. A
+/// device of one slot is updated by [`flash_in_place`].
 /// The report's node says how it ended: `boot_state` `Confirmed` and `app_version` the new version, or the old
 /// image running again (`Reverted`) and `last_result` saying why.
 pub async fn flash(
@@ -803,6 +913,9 @@ pub async fn flash(
 ) -> Result<Report, UpdateError> {
     let mut node = Node::open(&device, options.geometry, options.timeouts).await?;
     progress(Event::Node(&node.info));
+    if node.info.profile == Profile::InPlace {
+        return flash_in_place(node, device, reconnect, image, options, progress).await;
+    }
     let staged = node.stage(image, options, progress).await?;
     drop(device);
     let (node, device) = reboot_into_trial(node, reconnect, progress).await?;
