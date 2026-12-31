@@ -19,6 +19,8 @@ series-stm32g4 = []
 series-stm32l4 = []
 series-stm32h7 = []
 series-rp235x = []
+# For a bootloader with one slot in little flash: leaves out what two slots need. Only `BackendKind::InPlace` is accepted.
+in-place-only = []
 # Your own FlashGeometry, const-checked with `checked_on`.
 chip-custom = []
 # `EccError` for the errors of WireWeaver's `ww_ecc_flash` (`EccStrictFlash`: a torn word reads as `Error::Ecc`),

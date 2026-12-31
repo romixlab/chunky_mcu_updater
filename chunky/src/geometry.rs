@@ -109,6 +109,8 @@ pub struct EraseRun {
 /// Why a geometry cannot work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GeometryError {
+    /// A backend with two slots, which the feature `in-place-only` leaves out.
+    TwoSlots,
     /// A size is zero.
     ZeroSize,
     /// The write unit must divide the chunk.
@@ -192,7 +194,8 @@ impl FlashGeometry {
 
     /// True when an update is written over the running image (one slot).
     pub const fn in_place(&self) -> bool {
-        matches!(self.backend, BackendKind::InPlace)
+        // `validate` refuses every other backend with this feature
+        cfg!(feature = "in-place-only") || matches!(self.backend, BackendKind::InPlace)
     }
 
     /// Bank backend: the size of one bank. ACTIVE and DFU are the same span of the first and the second bank,
@@ -254,6 +257,9 @@ impl FlashGeometry {
 
     /// Checks every rule a layout must meet.
     pub const fn validate(&self) -> Result<(), GeometryError> {
+        if cfg!(feature = "in-place-only") && !matches!(self.backend, BackendKind::InPlace) {
+            return Err(GeometryError::TwoSlots);
+        }
         if let Err(e) = Self::validate_sizes(self.family, self.chunk, self.erase, self.write) {
             return Err(e);
         }
@@ -425,6 +431,7 @@ impl FlashGeometry {
 
 pub(crate) const fn fail(error: GeometryError) -> ! {
     match error {
+        GeometryError::TwoSlots => panic!("chunky geometry: the feature in-place-only takes the in place backend only"),
         GeometryError::ZeroSize => panic!("chunky geometry: chunk, erase and write sizes must not be zero"),
         GeometryError::WriteNotDividingChunk => panic!("chunky geometry: the write unit must divide the chunk"),
         GeometryError::ChunkNotDividingErase => panic!("chunky geometry: the chunk must divide the erase unit"),

@@ -5,6 +5,10 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- The feature `in-place-only` leaves two-slot layouts out of a bootloader with one slot, for less flash (BOOT-6).
+
 ### Changed
 
 - The SHA-256 of `chunky` is linked once, for less flash in a bootloader (BOOT-6).
