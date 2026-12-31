@@ -89,15 +89,17 @@ fn damage_record<M: FlashModel>(device: &Device<M, InPlace>, seed: u64) {
     let geometry = &device.geometry;
     let len = record_len(geometry.blocks(), geometry.write) as usize;
     let units = len / M::UNIT;
+    let header = PLAN_HEADER_LEN.div_ceil(M::UNIT);
     let base = geometry.state.offset as usize;
     let picks = bytes(seed + 1, 8);
     for i in 0..=(seed % 3) as usize {
         let pick = u16::from_le_bytes([picks[2 * i], picks[2 * i + 1]]) as usize;
-        // Every fourth time the header is hit for certain.
-        let unit = if seed.is_multiple_of(4) && i == 0 {
-            0
-        } else {
-            pick % units
+        let unit = match seed % 4 {
+            // The header is hit for certain.
+            0 if i == 0 => 0,
+            // Only flags are hit, so that the header is found and a flag before the damaged one counts.
+            1 => header + pick % (units - header),
+            _ => pick % units,
         };
         let at = base + unit * M::UNIT;
         let mut flash = device.flash.borrow_mut();
@@ -206,13 +208,7 @@ fn sweep<M: FlashModel>(chunk: u32, blocks: u32, damage: bool) {
             skipped_blocks += host.skipped_blocks;
         }
     }
-    let record = record_len(world.geometry.blocks(), world.geometry.write) as usize;
-    if damage && record <= M::UNIT {
-        // The whole record is one program page (RP2350), so any damage takes the header with it.
-        assert_eq!(skipped_blocks, 0, "a damaged header was used");
-    } else {
-        assert!(skipped_blocks > 0, "no cut was ever resumed behind a finished block");
-    }
+    assert!(skipped_blocks > 0, "no cut was ever resumed behind a finished block");
 }
 
 macro_rules! sweeps {
