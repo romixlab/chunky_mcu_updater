@@ -17,9 +17,9 @@
 
 use chunky_format::{DESCRIPTOR_MAGIC, FORMAT, FormatError, SEAL_LEN, SealCheck, SignedDescriptor};
 use embedded_storage::nor_flash::ReadNorFlash;
-use sha2::{Digest, Sha256};
 
 use crate::ecc::{EccError, ReadFault, try_read};
+use crate::hash::Hasher;
 
 pub use chunky_format::{DESCRIPTOR_DOMAIN, DescriptorBody as ImageDescriptor, Scheme};
 
@@ -87,11 +87,11 @@ impl SealCheck for Trust {
 
 /// The seal of an unsigned descriptor: SHA-256 over `domain || body`, then 32 zero bytes.
 pub fn unsigned_seal(domain: &[u8], body: &[u8]) -> [u8; SEAL_LEN] {
-    let mut sha = Sha256::new();
+    let mut sha = Hasher::new();
     sha.update(domain);
     sha.update(body);
     let mut seal = [0; SEAL_LEN];
-    seal[..32].copy_from_slice(&sha.finalize());
+    seal[..32].copy_from_slice(&sha.finish());
     seal
 }
 
@@ -247,7 +247,7 @@ where
     read(flash, expect.image_len, &mut raw)?;
     let descriptor = open_descriptor(&split_descriptor(&raw), trust, expect)?;
 
-    let mut sha = Sha256::new();
+    let mut sha = Hasher::new();
     let mut offset = 0;
     while offset < expect.image_len {
         let len = buf.len().min((expect.image_len - offset) as usize);
@@ -255,7 +255,7 @@ where
         sha.update(&buf[..len]);
         offset += len as u32;
     }
-    if sha.finalize().as_slice() != descriptor.image_sha256 {
+    if sha.finish() != descriptor.image_sha256 {
         return Err(ImageError::HashMismatch);
     }
     Ok(descriptor)

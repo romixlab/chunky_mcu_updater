@@ -5,6 +5,10 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- The SHA-256 of `chunky` is linked once, for less flash in a bootloader (BOOT-6).
+
 ## [0.12.0] - 2027-01-01
 
 ### Added

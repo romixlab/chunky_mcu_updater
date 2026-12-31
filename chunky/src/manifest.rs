@@ -10,12 +10,11 @@
 
 use chunky_format::{ChunkEntry, FORMAT, MANIFEST_MAGIC};
 use embedded_storage::nor_flash::ReadNorFlash;
-use sha2::{Digest, Sha256};
 
 use crate::descriptor::{Scheme, Trust};
 use crate::ecc::{EccError, ReadFault, try_read};
 use crate::geometry::FlashGeometry;
-use crate::hash::{ChunkHash, HASH_LEN, is_blank};
+use crate::hash::{ChunkHash, HASH_LEN, Hasher, is_blank};
 
 pub use chunky_format::ManifestHeader;
 
@@ -145,16 +144,16 @@ where
 /// truncated to its first 8 bytes. Equal digests mean the same geometry, scheme and chunks, so a host that holds
 /// a manifest with this digest need not read the slot (`ww_dfu` `Inventory::manifest_digest`).
 pub fn slot_digest(header: &ManifestHeader, states: impl IntoIterator<Item = ChunkState>) -> [u8; HASH_LEN] {
-    let mut sha = Sha256::new();
+    let mut sha = Hasher::new();
     let mut bytes = [0; HEADER_LEN];
     header.to_fixed(&mut bytes).expect("the buffer is the header's length");
-    sha.update(bytes);
+    sha.update(&bytes);
     let mut entry = [0; MAX_ENTRY_LEN];
     for state in states {
         let len = state.encode(&mut entry);
         sha.update(&entry[..len]);
     }
-    let full = sha.finalize();
+    let full = sha.finish();
     let mut out = [0; HASH_LEN];
     out.copy_from_slice(&full[..HASH_LEN]);
     out
