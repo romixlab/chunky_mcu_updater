@@ -470,6 +470,7 @@ dependencies = [
  "tokio",
  "wire_weaver_cli",
  "wire_weaver_client",
+ "ww_chorus_api",
  "ww_dfu",
 ]
 

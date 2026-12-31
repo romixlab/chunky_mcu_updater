@@ -62,7 +62,14 @@ pub async fn flash_in_place(
     progress(Event::Starting);
     board.node.reboot(BootTarget::App).await.map_err(waiting)?;
     let runs = |node: &NodeInfoOwned| node.role == Role::App && node.app.map(|app| app.version.0) == Some(version);
-    let board = reopen(board, reconnect, "the application with the new version", runs).await?;
+    let board = reopen(
+        board,
+        reconnect,
+        BootTarget::App,
+        "the application with the new version",
+        runs,
+    )
+    .await?;
     progress(Event::Back(&board.node.info));
     if let Some(plans) = &options.plans {
         plans.forget(image);
@@ -88,7 +95,10 @@ async fn into_updater(
     if board.node.info.role == Role::App {
         progress(Event::EnteringUpdater);
         board.node.reboot(BootTarget::Updater).await?;
-        board = reopen(board, reconnect, "the bootloader", |node| node.role != Role::App).await?;
+        board = reopen(board, reconnect, BootTarget::Updater, "the bootloader", |node| {
+            node.role != Role::App
+        })
+        .await?;
         progress(Event::Back(&board.node.info));
     }
     if !board.node.info.offers.stage {
@@ -103,6 +113,7 @@ async fn into_updater(
 async fn reopen(
     board: Board,
     reconnect: &mut impl Reconnect,
+    into: BootTarget,
     what: &'static str,
     wanted: impl Fn(&NodeInfoOwned) -> bool,
 ) -> Result<Board, UpdateError> {
@@ -111,7 +122,7 @@ async fn reopen(
     let deadline = Instant::now() + timeouts.reboot;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        let device = reconnect.reconnect(left).await.map_err(UpdateError::Reconnect)?;
+        let device = reconnect.reconnect(into, left).await.map_err(UpdateError::Reconnect)?;
         let error = match Node::open(&device, Some(geometry), Some(timeouts)).await {
             Ok(node) if wanted(&node.info) => return Ok(Board { node, _device: device }),
             Ok(node) => UpdateError::Timeout {
@@ -185,7 +196,7 @@ impl<'a> Update<'a> {
                     }
                     tracing::debug!("the link was lost: {e}");
                     progress(Event::LinkLost);
-                    board = reopen(board, reconnect, "the device", |_| true).await?;
+                    board = reopen(board, reconnect, BootTarget::Updater, "the device", |_| true).await?;
                     // a cut before the first erase leaves an application that starts
                     board = into_updater(board, reconnect, progress).await?;
                 }

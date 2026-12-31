@@ -10,7 +10,7 @@ use chunky::chips::STM32G0B1CE_IN_PLACE;
 use chunky_server::{ImageMeta, Signer, build_image, vectors};
 use chunky_ww_host::{Delivery, Event, Node, Options, PlanStore, Report, SealFor, Timeouts, UpdateError, flash};
 use tokio::task::LocalSet;
-use ww_dfu::Role;
+use ww_dfu::{BootTarget, Role};
 
 use crate::KB;
 use crate::sim::Lossy;
@@ -104,7 +104,11 @@ async fn host(
     options: &Options,
 ) -> (Result<Report, UpdateError>, Seen) {
     let mut seen = Seen::default();
-    let mut find = FindAgain { board, after_cut };
+    let mut find = FindAgain {
+        board,
+        after_cut,
+        expected: Vec::new(),
+    };
     let device = board.connect().await;
     let report = flash(device, &mut find, image, options, &mut |event| seen.on(&event, board)).await;
     (report, seen)
@@ -132,6 +136,26 @@ async fn a_whole_update_starts_the_new_application() {
             assert_eq!((seen.entered_updater, seen.links_lost), (1, 0));
             assert_runs(&board, &new, 2).await;
         }
+    })
+    .await;
+}
+
+/// A bootloader takes a host that connects early for a call to stay, so the search has to know what comes.
+#[tokio::test(start_paused = true)]
+async fn the_search_knows_what_the_board_was_asked_to_run() {
+    with_board(async {
+        let board = board("one-slot-expected", Some(&image(&old_payload(), 1)));
+        let mut find = FindAgain {
+            board: &board,
+            after_cut: AfterCut::GoesOn,
+            expected: Vec::new(),
+        };
+        let device = board.connect().await;
+        let new = image(&new_payload(), 2);
+        flash(device, &mut find, &new, &options(Delivery::Steps), &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!(find.expected, [BootTarget::Updater, BootTarget::App]);
     })
     .await;
 }
@@ -175,6 +199,7 @@ async fn a_link_lost_in_the_middle_goes_on() {
             let mut find = FindAgain {
                 board: &board,
                 after_cut: AfterCut::GoesOn,
+                expected: Vec::new(),
             };
             let report = flash(device, &mut find, &new, &options, &mut |event| {
                 seen.on(&event, &board);

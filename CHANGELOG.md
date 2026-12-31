@@ -11,6 +11,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `ww-chunky flash` over CAN waits for the application to start before it connects (BOOT-6).
+- `chunky_ww_host::Reconnect::reconnect` is told what the device was asked to run (NET-2).
 - `ChunkyNode::new` refuses a slot too short for its descriptor with `ConfigError::Slot` (NET-3).
 - The SHA-256 of `chunky` is linked once, for less flash in a bootloader (BOOT-6).
 

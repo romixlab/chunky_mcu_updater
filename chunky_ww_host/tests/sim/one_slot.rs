@@ -159,10 +159,13 @@ pub struct FindAgain<'a> {
     pub board: &'a OneSlotBoard,
     /// Told once, at the first search after a power cut.
     pub after_cut: AfterCut,
+    /// What the board was expected to run, search by search.
+    pub expected: Vec<BootTarget>,
 }
 
 impl Reconnect for FindAgain<'_> {
-    async fn reconnect(&mut self, timeout: Duration) -> Result<DynClient, String> {
+    async fn reconnect(&mut self, into: BootTarget, timeout: Duration) -> Result<DynClient, String> {
+        self.expected.push(into);
         if self.board.link.cuts.load(Ordering::Relaxed) > 0 {
             match self.after_cut {
                 AfterCut::GoesOn => {}
