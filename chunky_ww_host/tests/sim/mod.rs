@@ -6,6 +6,11 @@
 //! [`Faults`] make the device misbehave the ways a host must survive: a reply lost, DFU changed under the plan, a
 //! trial image that never confirms. [`Lossy`] puts it behind a slow UDP link (`in_process::udp_device`) that loses
 //! datagrams both ways, swaps neighbours and can be cut for a while.
+//!
+//! [`one_slot`] is the other board, one slot written in place by its bootloader, behind the same server.
+
+pub mod one_slot;
+mod served;
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -14,7 +19,7 @@ use std::time::Duration;
 
 use chunky::chips::STM32H725IG;
 use chunky::descriptor::Trust;
-use chunky_sim::{Device, H7, SimNode, Swap};
+use chunky_sim::{Device, H7, Swap};
 use chunky_ww::Limits;
 use chunky_ww_host::Reconnect;
 use tokio::sync::mpsc;
@@ -25,12 +30,14 @@ use wire_weaver_client::in_process::{self, TokioClock};
 use ww_client_server::StreamSideband;
 use ww_device::{DisconnectReason, LinkConfig, SessionKey};
 use ww_dfu::{
-    AckEvery, BootState, BootTarget, ChunkState, Error, MAX_CHUNKS_PAGE, NodeInfo, PlanSegment, Progress, Session,
-    Slot, SlotLayout, StageLimits, Target,
+    AckEvery, BootState, BootTarget, ChunkState, Error, MAX_CHUNKS_PAGE, NodeInfo, Offers, PlanSegment, Progress, Role,
+    Session, Slot, SlotLayout, StageLimits, Target,
 };
 use ww_si::units::{Block, Byte, Chunk, Step};
 use ww_si::{Bytes, Count, Index};
 use ww_stream::sink::SinkCredit;
+
+use served::{DfuNode, SimFlashPort};
 
 const MAX_MESSAGE: usize = 2048;
 /// USB high speed bulk endpoints.
@@ -128,6 +135,8 @@ pub struct LinkState {
     pub finish_op: AtomicU64,
     /// Power cuts that hit.
     pub cuts: AtomicU32,
+    /// `Inventory::chunks` calls the app answered: the manifest, page by page.
+    pub pages: AtomicU32,
 }
 
 impl SimB135 {
@@ -179,16 +188,20 @@ impl SimB135 {
 async fn connect(path: &str, timeout: Duration) -> Result<DynClient, String> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        let path = path.to_string();
-        match DynClient::traits_only(move |c| c.in_process_path(path.clone()))
-            .connect()
-            .await
-        {
+        match connect_once(path).await {
             Ok(device) => return Ok(device),
-            Err(e) if tokio::time::Instant::now() >= deadline => return Err(format!("{e:#}")),
+            Err(e) if tokio::time::Instant::now() >= deadline => return Err(e),
             Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
         }
     }
+}
+
+async fn connect_once(path: &str) -> Result<DynClient, String> {
+    let path = path.to_string();
+    DynClient::traits_only(move |c| c.in_process_path(path.clone()))
+        .connect()
+        .await
+        .map_err(|e| format!("{e:#}"))
 }
 
 /// Reconnects the host as a real one does on USB: waits until the device has reset and enumerated again, then
@@ -254,27 +267,38 @@ async fn device_thread(
         let word: &'static mut [u8] = Box::leak(vec![0u8; 32].into_boxed_slice());
         let buf: &'static mut [u8] = Box::leak(vec![0u8; chunky_ww::buf_len(&STM32H725IG)].into_boxed_slice());
         let node = device.node(limits, word, buf).expect("a node");
-        let app = App {
-            device,
-            node,
-            page: [ChunkState::Blank; MAX_CHUNKS_PAGE],
-            faults: faults.clone(),
-            reboot: None,
-            lose_reply: false,
-            begun: false,
-            plan_credit: plan_credit(),
-            link: link.clone(),
-        };
-        if run_app(app, &path, &faults, &link, &mut stop).await.is_none() {
+        let app = App::new(Firmware::TwoSlots, device, Box::new(node), &faults, &link);
+        if run_app(app, &path, &faults, &link, &mut stop).await == Ended::Stopped {
             return;
         }
     }
 }
 
+/// Which firmware answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Firmware {
+    /// The application of a device with two slots, which updates itself.
+    TwoSlots,
+    /// The application of a device with one slot: it only reboots into its updater.
+    Application,
+    /// The updater of a device with one slot.
+    Updater,
+}
+
+/// How a run of a firmware ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ended {
+    /// The test is over.
+    Stopped,
+    /// A reset: by a crash or a power cut, or into the target the host asked for.
+    Reset(Option<BootTarget>),
+}
+
 /// The app: `chunky_ww`'s node behind the generated server.
 pub struct App {
-    device: &'static Device<H7, Swap>,
-    node: SimNode<'static, H7, Swap>,
+    firmware: Firmware,
+    flash: &'static dyn SimFlashPort,
+    node: Box<dyn DfuNode>,
     page: [ChunkState; MAX_CHUNKS_PAGE],
     faults: Arc<Mutex<Faults>>,
     reboot: Option<BootTarget>,
@@ -293,6 +317,35 @@ fn plan_credit() -> SinkCredit {
 }
 
 impl App {
+    fn new(
+        firmware: Firmware,
+        flash: &'static dyn SimFlashPort,
+        node: Box<dyn DfuNode>,
+        faults: &Arc<Mutex<Faults>>,
+        link: &Arc<LinkState>,
+    ) -> Self {
+        App {
+            firmware,
+            flash,
+            node,
+            page: [ChunkState::Blank; MAX_CHUNKS_PAGE],
+            faults: faults.clone(),
+            reboot: None,
+            lose_reply: false,
+            begun: false,
+            plan_credit: plan_credit(),
+            link: link.clone(),
+        }
+    }
+
+    /// The application of a device with one slot has no update traits but `BootControl`.
+    fn may_update(&self) -> Result<(), Error> {
+        match self.firmware {
+            Firmware::Application => Err(Error::Unsupported),
+            Firmware::TwoSlots | Firmware::Updater => Ok(()),
+        }
+    }
+
     fn step(&mut self, index: u32) {
         self.link.steps.fetch_add(1, Ordering::Relaxed);
         let mut faults = self.faults.lock().unwrap();
@@ -308,13 +361,26 @@ impl App {
         if let (Some(chunk), false) = (dirty, self.begun) {
             let g = STM32H725IG;
             let at = (g.dfu.offset + chunk as u32 * g.chunk) as usize;
-            self.device.flash.borrow_mut().load(at, &vec![0x5A; g.chunk as usize]);
+            self.flash.load(at, &vec![0x5A; g.chunk as usize]);
         }
         self.begun = true;
     }
 
     fn node_node(&mut self, _cx: &mut Context<'_, impl BlockingEventOut>) -> RpcResult<NodeInfo<'_>> {
-        Ready(self.node.node())
+        let node = self.node.node();
+        Ready(match self.firmware {
+            Firmware::TwoSlots | Firmware::Updater => node,
+            Firmware::Application => NodeInfo {
+                role: Role::App,
+                offers: Offers {
+                    boot_control: true,
+                    inventory: false,
+                    stage: false,
+                    stage_bulk: false,
+                },
+                ..node
+            },
+        })
     }
 
     fn boot_boot_state(&mut self, _cx: &mut Context<'_, impl BlockingEventOut>) -> RpcResult<BootState> {
@@ -341,7 +407,7 @@ impl App {
         into: BootTarget,
     ) -> RpcResult<Result<(), wire_weaver::Error<'_, Error>>> {
         // B135: the updater is the ROM DFU, not simulated here
-        if into == BootTarget::Updater {
+        if into == BootTarget::Updater && self.firmware == Firmware::TwoSlots {
             return Ready(Err(Error::Unsupported.into()));
         }
         self.reboot = Some(into);
@@ -371,7 +437,11 @@ impl App {
         first: Index<Chunk, u16>,
         count: Count<Chunk, u16>,
     ) -> RpcResult<Result<MaxLen<RefVec<'_, ChunkState>, { MAX_CHUNKS_PAGE }>, wire_weaver::Error<'_, Error>>> {
-        Ready(match self.node.chunks(slot, first.get(), count.get(), &mut self.page) {
+        self.link.pages.fetch_add(1, Ordering::Relaxed);
+        let read = self
+            .may_update()
+            .and_then(|()| self.node.chunks(slot, first.get(), count.get(), &mut self.page));
+        Ready(match read {
             Ok(n) => Ok(MaxLen::new(RefVec::Slice { slice: &self.page[..n] }).unwrap()),
             Err(e) => Err(e.into()),
         })
@@ -395,7 +465,10 @@ impl App {
         header: MaxLen<RefVec<'_, u8>, { ww_dfu::MAX_HEADER_LEN.get() as usize }>,
     ) -> RpcResult<Result<Session, wire_weaver::Error<'_, Error>>> {
         self.dirty_dfu();
-        Ready(self.node.begin(target, &bytes(&header)).map_err(Into::into))
+        let begun = self
+            .may_update()
+            .and_then(|()| self.node.begin(target, &bytes(&header)));
+        Ready(begun.map_err(Into::into))
     }
 
     fn stage_erase(
@@ -453,7 +526,7 @@ impl App {
         _cx: &mut Context<'_, impl BlockingEventOut>,
     ) -> RpcResult<Result<BootState, wire_weaver::Error<'_, Error>>> {
         let finished = self.node.finish();
-        let ops = self.device.flash.borrow().ops();
+        let ops = self.flash.ops();
         self.link.finish_op.store(ops, Ordering::Relaxed);
         self.events(_cx);
         Ready(finished.map_err(Into::into))
@@ -488,11 +561,10 @@ impl App {
     ) -> RpcResult<Result<Session, wire_weaver::Error<'_, Error>>> {
         self.dirty_dfu();
         let every = ack_every.value().map_or(0, |b| b.get());
-        Ready(
-            self.node
-                .begin_bulk(target, &bytes(&header), total_len.get(), every)
-                .map_err(Into::into),
-        )
+        let begun = self
+            .may_update()
+            .and_then(|()| self.node.begin_bulk(target, &bytes(&header), total_len.get(), every));
+        Ready(begun.map_err(Into::into))
     }
 
     fn credit_bulk_plan(&mut self) -> &mut SinkCredit {
@@ -509,11 +581,11 @@ impl App {
 
     fn write_bulk_plan(&mut self, cx: &mut Context<'_, impl BlockingEventOut>, value: PlanSegment<'_>) {
         if self.link.segments.fetch_add(1, Ordering::Relaxed) == 0 {
-            let ops = self.device.flash.borrow().ops();
+            let ops = self.flash.ops();
             self.link.first_segment_op.store(ops, Ordering::Relaxed);
         }
         let ack = self.node.segment(value.offset.get(), &bytes(&value.data));
-        if self.device.flash.borrow().is_dead() {
+        if self.flash.is_dead() {
             return;
         }
         // the segment is consumed: its bytes are free again
@@ -569,7 +641,7 @@ impl WireWeaverAsyncApiBackend for Backend {
     ) -> Result<&'a [u8], ShrinkWrapError> {
         let reply = self.0.process_request_from(origin, data, scratch, out, medium);
         // a power cut: nothing more comes from the app
-        if std::mem::take(&mut self.0.lose_reply) || self.0.device.flash.borrow().is_dead() {
+        if std::mem::take(&mut self.0.lose_reply) || self.0.flash.is_dead() {
             return Ok(&[]);
         }
         reply
@@ -580,14 +652,14 @@ impl WireWeaverAsyncApiBackend for Backend {
     }
 }
 
-/// Runs the app until it resets (a reboot request, or a trial that crashes); `None` when stopped.
+/// Runs the app until it resets: a reboot request, a power cut or a trial that crashes.
 async fn run_app(
     app: App,
     path: &str,
     faults: &Arc<Mutex<Faults>>,
     link: &Arc<LinkState>,
     stop: &mut mpsc::UnboundedReceiver<()>,
-) -> Option<()> {
+) -> Ended {
     let lossy = faults.lock().unwrap().lossy;
     match lossy {
         None => {
@@ -617,7 +689,7 @@ async fn serve<K: SessionKey>(
     rx: impl ww_device::MessageRx<Key = K>,
     faults: &Arc<Mutex<Faults>>,
     stop: &mut mpsc::UnboundedReceiver<()>,
-) -> Option<()> {
+) -> Ended {
     let mut scratch = vec![0u8; MAX_MESSAGE];
     let mut event_scratch = vec![0u8; MAX_MESSAGE];
     let config = LinkConfig::new(
@@ -646,20 +718,20 @@ async fn serve<K: SessionKey>(
             _ = self_test, if !tested => {
                 tested = true;
                 if crashes {
-                    return Some(());
+                    return Ended::Reset(None);
                 }
                 backend.0.node.confirm().expect("the trial confirms");
             }
-            _ = stop.recv() => return None,
+            _ = stop.recv() => return Ended::Stopped,
         }
-        if backend.0.device.flash.borrow().is_dead() {
+        if backend.0.flash.is_dead() {
             // the power is gone: no Disconnect, the host finds out by itself
-            return Some(());
+            return Ended::Reset(None);
         }
-        if backend.0.reboot.take().is_some() {
+        if let Some(into) = backend.0.reboot.take() {
             // the reply is out with the Disconnect, then the device resets
             server.disconnect(DisconnectReason::RequestByUser).await;
-            return Some(());
+            return Ended::Reset(Some(into));
         }
     }
 }

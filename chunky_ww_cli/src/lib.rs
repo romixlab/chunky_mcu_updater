@@ -4,6 +4,7 @@
 //! the `ww-chunky` binary runs them too.
 #![forbid(unsafe_code)]
 
+mod can_reconnect;
 mod commands;
 
 use anyhow::Result;
@@ -84,6 +85,16 @@ mod tests {
                 "{args:?}"
             );
         }
+    }
+
+    /// `ww --can BUS:NODE chunky flash` addresses a node of a CAN bus, as every command of `ww` does.
+    #[test]
+    fn flash_takes_a_node_of_a_can_bus() {
+        let parsed = wire_weaver_cli::cli::root_command()
+            .try_get_matches_from(["ww", "--can", "can0:16", "chunky", "flash", "fw.elf"]);
+        let matches = parsed.expect("ww parses the command line");
+        assert_eq!(matches.subcommand_name(), Some("chunky"));
+        assert_eq!(matches.get_one::<String>("can").map(String::as_str), Some("can0:16"));
     }
 
     /// `ww chunky flash` takes the flags of `ww-chunky flash`, with ww's device selection before it.

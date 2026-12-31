@@ -9,6 +9,7 @@ repository.workspace = true
 chunky = { workspace = true, features = ["ed25519", "unsigned"] }
 chunky_server.workspace = true
 chunky_ww = { workspace = true, features = ["ed25519", "unsigned"] }
+sha2 = { workspace = true, features = ["std"] }
 thiserror = "2"
 tokio = { version = "1", features = ["time"] }
 tracing = "0.1"
@@ -22,7 +23,9 @@ ww_si = { git = "https://github.com/vhrdtech/ww_base", features = ["counting", "
 [dev-dependencies]
 chunky_sim.workspace = true
 chunky_ww_test_api = { path = "tests/api" }
-tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+embedded-storage.workspace = true
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt", "sync", "test-util", "time"] }
 wire_weaver_client = { git = "https://github.com/vhrdtech/wire_weaver", features = ["in_process"] }
 ww_client_server = { git = "https://github.com/vhrdtech/wire_weaver" }
 ww_device = { git = "https://github.com/vhrdtech/wire_weaver" }

@@ -14,7 +14,7 @@ use ww_dfu::{AckEvery, BulkStatus, Error, PlanAck, PlanSegmentOwned, Session, Ta
 use ww_si::{Bytes, Index};
 
 use crate::client::{Stage, StageBulk};
-use crate::push::{Counts, Stopped};
+use crate::push::{Counts, Start, Stopped};
 use crate::timing::Timeouts;
 use crate::update::Event;
 
@@ -31,13 +31,14 @@ enum Sent {
 
 /// Streams `body` (the plan after its `header`) to the node, resuming after a lost link up to `max_lost` times.
 /// `progress` hears how far the node has the body ([`Event::Sent`], in bytes) and the step a resumed session goes
-/// on from.
+/// on from. With [`Start::Kept`] nothing is sent to a node that has no record of the plan.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn push_bulk(
     bulk: &StageBulk,
     stage: &Stage,
     header: &[u8],
     body: &[u8],
+    mut start: Start,
     max_piece: usize,
     timeouts: &Timeouts,
     max_lost: u32,
@@ -51,6 +52,10 @@ pub(crate) async fn push_bulk(
     let mut lost = 0;
     loop {
         let session = begin(bulk, stage, &header, total, timeouts, &mut lost, max_lost).await?;
+        if start == Start::Kept && !session.resumed {
+            return Err(Stopped::NotKept);
+        }
+        start = Start::Anew;
         if session.resumed {
             progress(Event::Resumed {
                 from: session.resume_step.get(),
