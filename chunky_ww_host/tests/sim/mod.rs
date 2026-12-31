@@ -23,7 +23,7 @@ use wire_weaver::prelude::*;
 use wire_weaver_client::DynClient;
 use wire_weaver_client::in_process::{self, TokioClock};
 use ww_client_server::StreamSideband;
-use ww_device::{DisconnectReason, LinkConfig};
+use ww_device::{DisconnectReason, LinkConfig, SessionKey};
 use ww_dfu::{
     AckEvery, BootState, BootTarget, ChunkState, Error, MAX_CHUNKS_PAGE, NodeInfo, PlanSegment, Progress, Session,
     Slot, SlotLayout, StageLimits, Target,
@@ -561,12 +561,13 @@ impl WireWeaverAsyncApiBackend for Backend {
 
     async fn process_bytes<'a>(
         &mut self,
+        origin: &wire_weaver::CallContext,
         out: &mut wire_weaver::EventQueue<'_, Self::Lock>,
-        _medium: (),
+        medium: (),
         data: &[u8],
         scratch: &'a mut [u8],
     ) -> Result<&'a [u8], ShrinkWrapError> {
-        let reply = self.0.process_request_bytes(data, scratch, out, ());
+        let reply = self.0.process_request_from(origin, data, scratch, out, medium);
         // a power cut: nothing more comes from the app
         if std::mem::take(&mut self.0.lose_reply) || self.0.device.flash.borrow().is_dead() {
             return Ok(&[]);
@@ -598,22 +599,22 @@ async fn run_app(
             serve(app, tx, rx, faults, stop).await
         }
         Some(lossy) => {
-            use ww_device::udp::{UdpConnection, UdpSink, UdpSource};
+            use ww_device::udp::{SocketSink, SocketSource};
             const DATAGRAM: usize = ww_device::ww_link::UDP_MAX_DATAGRAM_LEN;
             let mut tx_buf = vec![0u8; DATAGRAM];
             let mut rx_buf = vec![0u8; MAX_MESSAGE + DATAGRAM];
-            let conn = UdpConnection::new(LossySocket::new(in_process::udp_device(path), lossy, link.clone()));
-            let tx = ww_device::FramedTx::new(UdpSink::new(&conn, 0), &mut tx_buf);
-            let rx = ww_device::FramedRx::new(UdpSource::new(&conn, 0), &mut rx_buf);
+            let socket = LossySocket::new(in_process::udp_device(path), lossy, link.clone());
+            let tx = ww_device::FramedTx::new(SocketSink::new(&socket), &mut tx_buf);
+            let rx = ww_device::FramedRx::new(SocketSource::new(&socket), &mut rx_buf);
             serve(app, tx, rx, faults, stop).await
         }
     }
 }
 
-async fn serve(
+async fn serve<K: SessionKey>(
     app: App,
-    tx: impl ww_device::MessageTx,
-    rx: impl ww_device::MessageRx,
+    tx: impl ww_device::MessageTx<Key = K>,
+    rx: impl ww_device::MessageRx<Key = K>,
     faults: &Arc<Mutex<Faults>>,
     stop: &mut mpsc::UnboundedReceiver<()>,
 ) -> Option<()> {
