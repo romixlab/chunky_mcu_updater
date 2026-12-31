@@ -282,7 +282,7 @@ ACTIVE and then `chunks` entries for the update slot (DFU), each in chunk order.
 |---|---|---|
 | 0 | 4 | magic `CKM2` |
 | 4 | 1 | format `2` |
-| 5 | 1 | backend: `1` swap (bootloader copies), `2` bank (hardware remap), `3` RP2350 boot ROM |
+| 5 | 1 | backend: `1` swap (bootloader copies), `2` bank (hardware remap), `3` RP2350 boot ROM, `4` one slot in place |
 | 6 | 1 | scheme the device accepts (§4.2) |
 | 7 | 4 | geometry id `u32` |
 | 11 | 2 | chunks `u16` |
@@ -349,7 +349,8 @@ Not implemented in chunky (BOOT-6).
 One slot. The application reboots into an **updater** (the bootloader with a transport, or a small
 write-protected recovery app at its own address) which receives the plan and applies it in place as it arrives.
 From the first erase until finish the slot is not bootable; the bootloader sees that and starts the updater
-again after any reset. Not implemented in chunky (BOOT-6).
+again after any reset. The manifest (§7) holds the one slot twice. Implemented in chunky (`chunky::in_place`), without
+COPY (§8.4 rule 1).
 
 ### 8.4 The in-place planner rules
 
@@ -395,6 +396,25 @@ or for a stored plan an apply journal of one write-once flag per step). After a 
 of the block that was in flight**, not at the step in flight: a cut program leaves a chunk that is neither blank
 nor right, and only an erase makes it programmable again (§8.4 rules 1 and 2 make that restart safe). For a
 stored plan the data is still in the plan area; a live updater asks the host for the steps again from there.
+
+The record of a live updater is private to the device. chunky's (`chunky::progress`) is one partition:
+
+| Offset | Size | Content |
+|---|---|---|
+| 0 | 145, padded with `0xFF` to a write unit | the plan header |
+| then, per erase block | 8, padded with `0xFF` to a write unit | that block's flag, written once when the block is finished |
+
+A flag holds the ERASE steps (`u16`) and the WRITE steps (`u16`) done since the start of the plan, then the first 4
+bytes of SHA-256 over the header, the block's index (`u16`) and the two counts. Without COPY the counts give the next
+step and its body offset. For any such record:
+
+- The updater answers the same header with `resumed` and the step or body byte of that ERASE. The host then needs no
+  manifest.
+- A record that is unreadable, damaged or of another header is not used: §9.1 applies. A damaged flag is skipped, and the
+  last good one before it counts.
+- The header does not cover the steps. A plan that is refused for breaking the rules of §6.2, or whose image does not
+  verify at the end, loses its record.
+- The record's partition is erased once per plan, after its start is overwritten with zeros and before the first step.
 
 ## 10. Carriers and segmentation
 
@@ -479,4 +499,5 @@ To settle with upstream before this draft is agreed:
 4. **Version floor and sequence numbers.** The floor is the security counter of the last confirmed image, raised
    only by the bootloader. Whether a plan or a session also needs a sequence number (replay of an old plan of a
    valid release is harmless today: it is refused below the floor, and otherwise installs a valid release).
-5. **In place** (§8.2, §8.3, §9.3): the session record and apply journal formats are not fixed here yet.
+5. **In place** (§8.2, §8.3, §9.3): the apply journal of a stored plan is not fixed here yet. The record of a live
+   updater is written down in §9.3 as chunky has it; whether it should be part of the protocol is open.

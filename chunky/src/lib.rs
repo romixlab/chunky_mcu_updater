@@ -3,6 +3,8 @@
 //! The device reports a hash per flash chunk ([`manifest`]), the server answers with a plan of erase, copy and
 //! write steps ([`plan`]), and the device applies it into its inactive area ([`apply`]). A boot backend
 //! ([`backend`]) then switches to the new image, gives it one trial boot and reverts when it does not confirm.
+//! With one image slot an updater applies the plan over the running image instead ([`in_place`]), with no trial and
+//! no way back, and a record in flash says where to go on after a power cut ([`progress`]).
 //!
 //! Everything a device accepts from outside is untrusted: see `SECURITY.md` in the repository.
 #![no_std]
@@ -28,9 +30,11 @@ pub mod ecc;
 pub mod floor;
 pub mod geometry;
 pub mod hash;
+pub mod in_place;
 pub mod manifest;
 pub mod part;
 pub mod plan;
+pub mod progress;
 pub mod series;
 pub mod stream;
 

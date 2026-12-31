@@ -9,6 +9,10 @@
 //! A chunk is programmed by COPY when the running image holds the same bytes anywhere (zero bytes on the wire),
 //! else by WRITE. COPY sources are only ever in ACTIVE, which no step can write, so the order of steps cannot
 //! invalidate a source.
+//!
+//! In place there is one slot, and every step writes the running image (SPEC §8.4). Rule 2 and COPY are off: every
+//! block that is programmed is erased first, and every chunk of it is a WRITE. The descriptor lies in the last chunk
+//! and steps go upwards, so it is programmed last.
 
 use std::collections::HashMap;
 use std::io;
@@ -75,7 +79,7 @@ pub struct Policy {
     /// Program chunks the device reports blank without erasing their block first. `None` picks by geometry:
     /// yes where a chunk is smaller than an erase unit (that is what makes a resume cheap there), no where a
     /// chunk is an erase unit (an erase cut by power loss can read blank and still be marginal; erasing again
-    /// costs nothing on the wire).
+    /// costs nothing on the wire). In place never, whatever is asked for here.
     pub trust_blank: Option<bool>,
 }
 
@@ -110,7 +114,7 @@ pub enum PlanningError {
     GeometryMismatch,
     /// The release is sealed in a way the device does not accept.
     SchemeMismatch,
-    /// The manifest does not fit the geometry.
+    /// The manifest does not fit the geometry (in place: its halves, both the one slot, differ).
     BadManifest,
     /// The image is not a chunky image.
     BadImage(ImageError),
@@ -235,10 +239,14 @@ pub fn plan(
     if manifest.active.len() != chunks || manifest.dfu.len() != chunks || release.chunks.len() != chunks {
         return Err(PlanningError::BadManifest);
     }
+    let in_place = geometry.in_place();
+    if in_place && manifest.active != manifest.dfu {
+        return Err(PlanningError::BadManifest);
+    }
     if manifest.header.scheme != info.scheme {
         return Err(PlanningError::SchemeMismatch);
     }
-    let trust_blank = policy.trust_blank.unwrap_or(geometry.chunk < geometry.erase);
+    let trust_blank = !in_place && policy.trust_blank.unwrap_or(geometry.chunk < geometry.erase);
 
     let mut sources: HashMap<ChunkHash, u16> = HashMap::new();
     for (index, state) in manifest.active.iter().enumerate() {
@@ -257,7 +265,9 @@ pub fn plan(
             return Ok(());
         };
         let dst = index as u16;
-        let source = if manifest.active[index] == ChunkState::Hash(hash) {
+        let source = if in_place {
+            None
+        } else if manifest.active[index] == ChunkState::Hash(hash) {
             Some(dst)
         } else {
             sources.get(&hash).copied()

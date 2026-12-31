@@ -1,5 +1,6 @@
-//! chunky on WireWeaver: the device side of `ww_dfu` (A/B applied live: scenario `2C-APP-STEP`, one step per call,
-//! and `2C-APP-BULK`, the plan in one stream).
+//! chunky on WireWeaver: the device side of `ww_dfu`. A/B applied live is scenario `2C-APP-STEP`, one step per call,
+//! and `2C-APP-BULK`, the plan in one stream; one slot written in place by its updater is `1L-UPD-STEP` and
+//! `1L-UPD-BULK`.
 //!
 //! [`ChunkyNode`] answers the methods of `ww_dfu`'s `UpdateNode`, `BootControl`, `Inventory`, `Stage` and
 //! `StageBulk` with the chunky core underneath: the manifest for `Inventory`, the apply engine ([`Applier`]) for
@@ -37,6 +38,20 @@
 //!   is [`Error::Busy`].
 //! - **Reset.** A session lives in RAM: after a reset or a power cut it is gone, and the host reads the manifest
 //!   again and plans what is left (SPEC §9.1). The flash is the progress record.
+//!
+//! # In place
+//!
+//! With a geometry of one slot (`FlashGeometry::in_place`) the node is the updater: it reports `Role::Bootloader`
+//! and `Profile::InPlace`, and starts without a valid image, with `NodeInfo::app` `None` and
+//! `BootState::Updating`. `active` and `dfu` are then two handles on the same slot, and the backend is
+//! `chunky::in_place::InPlaceUpdater`. What differs:
+//!
+//! - The slot is no longer a valid image from the first ERASE on, and the node says so.
+//! - `begin` and `begin_bulk` find a plan that a power cut interrupted in the progress record and answer `resumed`
+//!   with the step or the body byte to go on from, always an ERASE. The host needs no manifest for that, only the
+//!   plan it had. Any other header starts a new record, and the host has read the manifest for it as usual.
+//! - `finish` answers `Confirmed`: the image verified and is bootable. There is no trial, and `revert` is
+//!   [`Error::Unsupported`], like everything asked of `Slot::Inactive`.
 //!
 //! # Errors
 //!
@@ -118,7 +133,8 @@ pub enum ConfigError {
     InFlight,
     /// The product name is longer than [`MAX_PRODUCT_LEN`].
     Product,
-    /// ACTIVE does not verify (the bootloader verified it before it jumped, so the flash changed or failed).
+    /// ACTIVE does not verify (the bootloader verified it before it jumped, so the flash changed or failed). Not
+    /// returned in place while the backend says that the slot holds no valid image.
     Running(ImageError),
     /// The boot backend failed.
     Backend,
@@ -208,7 +224,10 @@ pub struct ChunkyNode<'a, A, D, B> {
     /// [`StepStream::buf_len`]: the WRITE being put together from pieces (its first chunk), or the step in flight
     /// of a bulk session.
     step: &'a mut [u8],
-    running: ImageDescriptor,
+    /// The image in ACTIVE; `None` only in place, while the slot holds no valid one.
+    running: Option<ImageDescriptor>,
+    /// The highest security counter of an image this node saw in ACTIVE. In place it outlives the image.
+    counter: u32,
     boot_state: chunky::BootState,
     /// `revert` was called on the trial image: `confirm` is refused from then on.
     reverting: bool,
@@ -237,8 +256,8 @@ where
     D::Error: EccError,
     B: BootBackend,
 {
-    /// The node for this boot. Verifies ACTIVE to learn the running image (milliseconds on a fast part) and reads
-    /// the boot state. `buf` is at least [`buf_len`] bytes.
+    /// The node for this boot. Reads the boot state and verifies ACTIVE to learn the running image (milliseconds on
+    /// a fast part), unless the backend says that there is none (in place). `buf` is at least [`buf_len`] bytes.
     pub fn new(
         config: NodeConfig<'a>,
         mut active: A,
@@ -268,11 +287,18 @@ where
             image_len: geometry.image_len(),
             floor: 0,
         };
-        let running = verify_image(&mut active, &config.trust, &expect, scratch).map_err(ConfigError::Running)?;
         let boot_state = backend.boot_state().map_err(|_| ConfigError::Backend)?;
+        let running = match boot_state {
+            chunky::BootState::Updating => None,
+            _ => Some(verify_image(&mut active, &config.trust, &expect, scratch).map_err(ConfigError::Running)?),
+        };
         let last_result = match boot_state {
             chunky::BootState::Reverted => LastResult {
                 outcome: Outcome::Reverted,
+                version: None,
+            },
+            chunky::BootState::Updating => LastResult {
+                outcome: Outcome::Recovery,
                 version: None,
             },
             _ => LastResult {
@@ -288,6 +314,7 @@ where
             scratch,
             step,
             running,
+            counter: running.map_or(0, |image| image.security_counter),
             boot_state,
             reverting: false,
             last_result,
@@ -302,17 +329,18 @@ where
         })
     }
 
-    /// The image that runs, as verified at start.
-    pub fn running(&self) -> &ImageDescriptor {
-        &self.running
+    /// The image that runs, as verified at start. In place the image in the slot, `None` while it is not valid.
+    pub fn running(&self) -> Option<&ImageDescriptor> {
+        self.running.as_ref()
     }
 
     /// The lowest security counter a plan's image may have: the floor, or the running image's counter once it
-    /// is confirmed (the bootloader raises the floor to it only at the next reset).
+    /// is confirmed (the bootloader raises the floor to it only at the next reset). In place the counter of an
+    /// image that was valid in this boot still counts after its first erase; after a reset only the floor is left.
     pub fn effective_floor(&self) -> u32 {
         match self.boot_state {
-            chunky::BootState::Confirmed | chunky::BootState::Reverted => {
-                self.config.floor.max(self.running.security_counter)
+            chunky::BootState::Confirmed | chunky::BootState::Reverted | chunky::BootState::Updating => {
+                self.config.floor.max(self.counter)
             }
             chunky::BootState::Staged | chunky::BootState::Trial => self.config.floor,
         }
@@ -324,21 +352,22 @@ where
     /// one `Inventory::manifest_digest` computed for ACTIVE, if it did.
     pub fn node(&self) -> NodeInfo<'a> {
         NodeInfo {
-            role: Role::App,
-            profile: Profile::AB(match self.config.geometry.backend {
-                chunky::BackendKind::Swap => SlotSwitch::Copy,
-                _ => SlotSwitch::Remap,
-            }),
+            role: if self.in_place() { Role::Bootloader } else { Role::App },
+            profile: match self.config.geometry.backend {
+                chunky::BackendKind::InPlace => Profile::InPlace,
+                chunky::BackendKind::Swap => Profile::AB(SlotSwitch::Copy),
+                _ => Profile::AB(SlotSwitch::Remap),
+            },
             product: MaxLen::new(self.config.product).expect("checked in new"),
             geometry: GeometryId(self.config.geometry.id()),
             seal: match self.config.trust.scheme() {
                 Scheme::Unsigned => Seal::Unsigned,
                 Scheme::Ed25519 => Seal::Ed25519,
             },
-            app: Some(ImageInfo {
-                product: ProductId(self.running.product_id),
-                version: ImageVersion(self.running.version),
-                security_counter: SecurityCounter(self.running.security_counter),
+            app: self.running.map(|image| ImageInfo {
+                product: ProductId(image.product_id),
+                version: ImageVersion(image.version),
+                security_counter: SecurityCounter(image.security_counter),
             }),
             security_floor: SecurityCounter(self.effective_floor()),
             manifest_digest: self.active_digest,
@@ -376,15 +405,19 @@ where
         if self.boot_state == chunky::BootState::Confirmed {
             self.last_result = LastResult {
                 outcome: Outcome::Confirmed,
-                version: Some(ImageVersion(self.running.version)),
+                version: self.running.map(|image| ImageVersion(image.version)),
             };
         }
         Ok(())
     }
 
     /// `BootControl::revert`. On the trial image: it is not confirmed from now on, so the next reset reverts it.
-    /// With an image staged: the image is withdrawn, the running one stays.
+    /// With an image staged: the image is withdrawn, the running one stays. In place there is nothing to go back to:
+    /// [`Error::Unsupported`].
     pub fn revert(&mut self) -> Result<(), Error> {
+        if self.in_place() {
+            return Err(Error::Unsupported);
+        }
         self.refresh()?;
         match self.boot_state {
             chunky::BootState::Trial => {
@@ -403,8 +436,9 @@ where
 
     // Inventory
 
-    /// `Inventory::layout`: both slots have the image's layout.
-    pub fn layout(&self, _slot: Slot) -> Result<SlotLayout, Error> {
+    /// `Inventory::layout`: both slots have the image's layout. In place there is no `Slot::Inactive`.
+    pub fn layout(&self, slot: Slot) -> Result<SlotLayout, Error> {
+        self.has(slot)?;
         let geometry = self.config.geometry;
         Ok(SlotLayout {
             chunk_size: Fixed::new(geometry.chunk),
@@ -417,6 +451,7 @@ where
     /// `Inventory::manifest_digest` (`chunky::manifest::slot_digest`): hashes the whole slot; ACTIVE's is kept and
     /// shows in `node` from then on.
     pub fn manifest_digest(&mut self, slot: Slot) -> Result<[u8; 8], Error> {
+        self.has(slot)?;
         let geometry = self.config.geometry;
         let scheme = self.config.trust.scheme();
         match slot {
@@ -443,6 +478,7 @@ where
     /// come back at the end of the slot, past [`MAX_CHUNKS_PAGE`] or past `out`'s length (the firmware sizes `out`
     /// to what its reply buffer holds).
     pub fn chunks(&mut self, slot: Slot, first: u16, count: u16, out: &mut [ChunkState]) -> Result<usize, Error> {
+        self.has(slot)?;
         let geometry = self.config.geometry;
         let chunks = geometry.chunks();
         if first as u32 >= chunks {
@@ -486,7 +522,8 @@ where
     }
 
     /// `Stage::begin`: checks the header and the target's descriptor (nothing is written), or resumes the open
-    /// session when `header` is byte for byte its header (a bulk one included: it goes on step by step).
+    /// session when `header` is byte for byte its header (a bulk one included: it goes on step by step). In place
+    /// also a session that a reset ended, from the progress record.
     pub fn begin(&mut self, target: Target, header: &[u8]) -> Result<Session, Error> {
         let resumed = self.open(target, header)?;
         self.bulk = None;
@@ -559,11 +596,16 @@ where
         if data.len() as u64 > (bulk.total - have) as u64 {
             return Some(self.fail(have, Error::OutOfRange));
         }
+        if let Err(e) = self.keep_progress() {
+            return Some(self.fail(have, e));
+        }
+        let applier = self.session.as_mut()?;
         let before = applier.steps_done();
         let pushed = self
             .stream
             .push(applier, data, self.step, &mut self.active, &mut self.dfu, self.scratch);
         let (done, steps, at) = (applier.steps_done(), applier.step_count(), applier.body_done());
+        let kept = self.keep_progress();
         if done != before {
             self.events.push(StageEvent::Applying {
                 done: Count::new(done),
@@ -571,7 +613,10 @@ where
             });
         }
         if let Err(e) = pushed {
-            let e = map_error(e, self.boot_state);
+            let e = self.refused(e);
+            return Some(self.fail(at, e));
+        }
+        if let Err(e) = kept {
             return Some(self.fail(at, e));
         }
         let have = at + self.stream.held();
@@ -717,9 +762,9 @@ where
         })
     }
 
-    /// `Stage::finish`: verifies the whole image against the descriptor the plan announced and stages it. A
-    /// failed verification ends the session (DFU does not hold the image; the host plans again). After a failed
-    /// bulk session it answers the session's error.
+    /// `Stage::finish`: verifies the whole image against the descriptor the plan announced and stages it; in place
+    /// it is bootable from then on, and the answer is `Confirmed`. A failed verification ends the session (DFU does
+    /// not hold the image; the host plans again). After a failed bulk session it answers the session's error.
     pub fn finish(&mut self) -> Result<BootState, Error> {
         if let Some((_, e)) = self.failed {
             return Err(e);
@@ -729,6 +774,7 @@ where
                 self.refresh()?;
                 return match self.boot_state {
                     chunky::BootState::Staged => Ok(BootState::Staged),
+                    chunky::BootState::Confirmed if self.in_place() => Ok(BootState::Confirmed),
                     _ => Err(Error::NoSession),
                 };
             }
@@ -743,8 +789,16 @@ where
         let version = applier.descriptor().version;
         let image_len = self.config.geometry.image_len();
         let result = match applier.finish(&mut self.dfu, &mut self.backend, self.scratch) {
-            Ok(_) => {
+            Ok(image) => {
                 self.finished = true;
+                if self.in_place() {
+                    self.running = Some(image);
+                    self.counter = self.counter.max(image.security_counter);
+                    self.last_result = LastResult {
+                        outcome: Outcome::Confirmed,
+                        version: Some(ImageVersion(version)),
+                    };
+                }
                 self.events.push(StageEvent::Verifying {
                     done: Bytes::new(image_len),
                     total: Bytes::new(image_len),
@@ -817,10 +871,41 @@ where
             }
         };
         self.end_session();
+        let resumed = applier.resumed();
         self.session = Some(applier);
         self.failed = None;
         self.finished = false;
-        Ok(false)
+        Ok(resumed)
+    }
+
+    /// One slot, and this node is its updater.
+    fn in_place(&self) -> bool {
+        self.config.geometry.in_place()
+    }
+
+    /// In place there is no inactive slot to ask about.
+    fn has(&self, slot: Slot) -> Result<(), Error> {
+        match slot {
+            Slot::Inactive if self.in_place() => Err(Error::Unsupported),
+            _ => Ok(()),
+        }
+    }
+
+    /// In place: the open session writes the slot. Brings the progress record up to date and forgets the image that
+    /// was in the slot. With two slots it does nothing.
+    fn keep_progress(&mut self) -> Result<(), Error> {
+        if !self.in_place() {
+            return Ok(());
+        }
+        let Some(applier) = &mut self.session else {
+            return Ok(());
+        };
+        applier
+            .keep_progress(&mut self.backend)
+            .map_err(|e| map_error(e, self.boot_state))?;
+        self.running = None;
+        self.active_digest = None;
+        self.refresh()
     }
 
     /// Drops what a session holds besides its engine.
@@ -857,6 +942,13 @@ where
         if self.piece.is_some_and(|p| p.index == index) {
             return Err(Error::StepMismatch);
         }
+        // In place an ERASE is the first step of every plan: the record starts before it runs.
+        if index == applier.steps_done() && matches!(op, StepOp::Erase { .. }) {
+            self.keep_progress()?;
+        }
+        let Some(applier) = &mut self.session else {
+            return Err(Error::NoSession);
+        };
         let applied = applier.apply_at(index, op, &mut self.active, &mut self.dfu, self.scratch);
         self.applied(applied)
     }
@@ -871,11 +963,20 @@ where
                         total: Count::new(applier.step_count()),
                     });
                 }
-                Ok(())
+                self.keep_progress()
             }
             Ok(Applied::Repeat) => Ok(()),
-            Err(e) => Err(map_error(e, self.boot_state)),
+            Err(e) => Err(self.refused(e)),
         }
+    }
+
+    /// The answer to a refused step. In place a plan that breaks the rules also loses its progress record.
+    fn refused(&mut self, e: ApplyError) -> Error {
+        let dropped = match &mut self.session {
+            Some(applier) => applier.step_refused(&e, &mut self.backend),
+            None => Ok(()),
+        };
+        map_error(dropped.err().unwrap_or(e), self.boot_state)
     }
 
     /// The `Hashing` event of a slot hashed whole.
@@ -911,6 +1012,7 @@ pub fn ww_state(state: chunky::BootState) -> BootState {
         chunky::BootState::Reverted => BootState::Reverted,
         chunky::BootState::Staged => BootState::Staged,
         chunky::BootState::Trial => BootState::Trial,
+        chunky::BootState::Updating => BootState::Updating,
     }
 }
 
@@ -940,7 +1042,8 @@ pub fn map_error(e: ApplyError, state: chunky::BootState) -> Error {
         ApplyError::Incomplete => Error::Incomplete,
         ApplyError::DataMismatch => Error::HashMismatch,
         ApplyError::SourceMismatch | ApplyError::SourceUnreadable => Error::SourceMismatch,
-        ApplyError::NotBlank => Error::Custom(CUSTOM_NOT_BLANK),
+        ApplyError::CopyInPlace => Error::SourceMismatch,
+        ApplyError::NotBlank | ApplyError::NotErased => Error::Custom(CUSTOM_NOT_BLANK),
         ApplyError::WrongImage => Error::VerifyFailed,
         ApplyError::VerifyFailed | ApplyError::Backend | ApplyError::Flash => Error::Flash,
     }

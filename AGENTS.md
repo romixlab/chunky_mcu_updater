@@ -73,7 +73,8 @@ adding a dependency.
   (the sealed 128-byte image descriptor, `Trust` as the seal check, verify before decode), `floor.rs` (the version floor counter), `manifest.rs`,
   `plan.rs` (wire formats), `apply.rs` (the engine that runs an untrusted plan), `stream.rs` (a plan body in
   pieces, framed into steps), `ecc.rs` (`EccError`,
-  `try_read`, `Masked`; `EccError` for `ww_ecc_flash` behind feature `ww-ecc-flash`), `part.rs` (`Part`, `ReadOnly`), `backend.rs` (`BootBackend`).
+  `try_read`, `Masked`; `EccError` for `ww_ecc_flash` behind feature `ww-ecc-flash`), `part.rs` (`Part`, `ReadOnly`), `backend.rs` (`BootBackend`),
+  `in_place.rs` (the backend of one slot written by its updater), `progress.rs` (its progress record).
 - `chunky_swap/` — the embassy-boot backend, `no_std`: `boot()` is the bootloader's whole decision,
   `SwapUpdater` the application's handle, `Guarded` the state partition as embassy-boot gets it.
 - `chunky_bank/` — the hardware bank swap backend, `no_std`: `boot()` again the whole decision, `BankUpdater`
