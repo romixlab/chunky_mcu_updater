@@ -68,6 +68,9 @@ mod two_slots {
 
     /// STM32G0B1RE (512 KB in 2 KB pages) as one bank, embassy-boot swap: 24 KB bootloader, 4 KB STATE, FLOOR,
     /// 226 KB ACTIVE up to the bank border at 256 KB ([`crate::series`] says why), 228 KB DFU, 28 KB spare.
+    ///
+    /// It is the layout of the STM32G0B1CE as well, which has the same flash: a board that keeps 8 KB of settings at
+    /// `0x0807_E000` has them in the spare.
     pub const STM32G0B1RE_LAYOUT: Layout = Layout::checked_for_any_series(
         Chip::single(Line::G0B1, 512 * KB),
         board(Profile::Swap, 24 * KB, 2 * KB),
