@@ -76,7 +76,8 @@ mod two_slots {
     pub const STM32G0B1RE: FlashGeometry = STM32G0B1RE_LAYOUT.geometry();
 
     /// STM32G0B1CE, which has the flash of the STM32G0B1RE, embassy-boot swap with a 16 KB bootloader: room for one
-    /// that checks no signature, and 8 KB more for the image. 4 KB STATE, FLOOR, 234 KB ACTIVE up to the bank border,
+    /// that checks no signature, and 8 KB more for the image. A bootloader that verifies Ed25519 does not fit: use
+    /// [`STM32G0B1RE_LAYOUT`] for signed images. 4 KB STATE, FLOOR, 234 KB ACTIVE up to the bank border,
     /// 236 KB DFU, 20 KB spare: a board that keeps 8 KB of settings at `0x0807_E000` has them there.
     pub const STM32G0B1CE_LAYOUT: Layout = Layout::checked_for_any_series(
         Chip::single(Line::G0B1, 512 * KB),

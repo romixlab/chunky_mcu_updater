@@ -290,6 +290,10 @@ and a counter at or above the floor. Use it only where that channel is physicall
 
 Flash saved by leaving the verifier out, per family: to be measured (SEC-8).
 
+The preset `stm32g0b1ce` is for unsigned images only: its bootloader region is 16 KB, and a swap bootloader without the
+verifier takes 13 KB of them. A device that is to check signatures later starts with `stm32g0b1re` (24 KB), because a
+change of the layout moves every partition and needs a debug probe.
+
 ## Keys
 
 - One Ed25519 release key per product line. The private half stays on a hardware key with an offline paper
