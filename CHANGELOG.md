@@ -5,6 +5,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.14.0] - 2027-01-01
+
 ### Added
 
 - `chunky_ww_host::stage_two_slots`: `Node::stage` that connects again after a reset or a lost link (NET-2).
