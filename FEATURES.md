@@ -256,7 +256,8 @@ Design: [SECURITY.md](SECURITY.md).
   trial, confirmed or reverted (lost after `finish`) ends the download, a foreign image is `OtherImage`. Limits:
   `max_lost` lost links in a row that left no less to send, `Timeouts::reboot` per search, `max_offline` (10 minutes)
   for all searches. Then `StillOld` names the cause and says that the old image runs, or `MayBeStaged` after `finish`.
-  The loop is `transfer.rs`, shared with one slot. Tests: `tests/resets`. Open: on hardware (B129A over CAN).
+  The loop is `transfer.rs`, shared with one slot. Tests: `tests/resets`. On an STM32G0B1 with two slots, resets 1.5, 4
+  and 7 s into a CAN download and 4 s into a USB one all went on by themselves (29 to 44 s in all).
   One slot (BOOT-6): `flash` turns to `flash_in_place`. It reboots the application into its updater, finds the device
   again, sends the plan, and waits for the application with the new version. After a lost link or a power cut it goes
   on with the plan at hand, from the ERASE that `begin` answers. `PlanStore` keeps the plan on disk under the hash of

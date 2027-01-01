@@ -9,7 +9,7 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 - `chunky_ww_host::stage_two_slots`: `Node::stage` that connects again after a reset or a lost link (NET-2).
 - `Options::max_offline` limits the time without the device in one update; two slots: 10 minutes by default (NET-2).
-- `UpdateError::StillOld`, `MayBeStaged` and `OtherImage` say what a device with two slots runs after a failure (NET-2).
+- **Breaking:** `UpdateError::StillOld`, `MayBeStaged` and `OtherImage` say what a device with two slots runs after a failure (NET-2).
 
 ### Changed
 
