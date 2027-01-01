@@ -34,6 +34,7 @@ pub mod in_place;
 pub mod plan_store;
 pub mod push;
 pub mod timing;
+mod transfer;
 pub mod update;
 
 pub use client::Dfu;
