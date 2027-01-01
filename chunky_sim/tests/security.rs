@@ -172,6 +172,73 @@ fn rollback_below_the_floor_is_refused_everywhere() {
     assert!(device.dump(world.geometry.active) == world.new);
 }
 
+/// The application confirms the new release and then, before any reset, stages the old one behind the node's back:
+/// the stored floor still is the old release's. One reset later it is refused, not swapped in.
+#[test]
+fn an_older_release_staged_right_after_a_confirm_is_refused() {
+    let world = world();
+    for cut in [None, Some(0), Some(1), Some(2), Some(3)] {
+        let device = world.device::<Model>();
+        let to_new = world.plan_for(&device.manifest().unwrap(), &world.new_release);
+        device.boot().unwrap();
+        device.apply(&to_new.encode()).unwrap();
+        assert!(matches!(
+            device.boot(),
+            Ok(BootOutcome::Run {
+                state: BootState::Trial,
+                ..
+            })
+        ));
+        device.confirm().unwrap();
+        assert_eq!(device.floor(), 1, "no boot has seen the new release confirmed yet");
+        device
+            .flash
+            .borrow_mut()
+            .load(world.geometry.dfu.offset as usize, &world.old);
+        device.mark_staged_unchecked().unwrap();
+
+        if let Some(after) = cut {
+            // Power fails in the boot that refuses it, the next one starts over.
+            device.flash.borrow_mut().cut_after(after, after + 1);
+            let _ = device.boot();
+            device.flash.borrow_mut().power_on();
+            device.flash.borrow_mut().disarm();
+        }
+        let outcome = device.boot().unwrap();
+        let BootOutcome::Run { image, state, rejected } = outcome else {
+            panic!("cut {cut:?}: {outcome:?}")
+        };
+        assert_eq!(image.version, 2, "cut {cut:?}");
+        assert_ne!(state, BootState::Trial, "cut {cut:?}");
+        if cut.is_none() {
+            // after a cut in the STATE erase the same image reports "reverted" (SECURITY.md "Findings so far")
+            assert_eq!(state, BootState::Confirmed);
+            assert_eq!(rejected, Some(ImageError::RolledBack));
+        }
+        assert_eq!(device.floor(), 2, "cut {cut:?}");
+        assert!(device.dump(world.geometry.active) == world.new, "cut {cut:?}");
+    }
+}
+
+/// An ACTIVE that rots under a staged update does not stand in its way, and raises no floor.
+#[test]
+fn a_staged_release_replaces_an_active_one_that_no_longer_verifies() {
+    let world = world();
+    let device = booted(&world);
+    let to_new = world.plan_for(&device.manifest().unwrap(), &world.new_release);
+    device.apply(&to_new.encode()).unwrap();
+    device
+        .flash
+        .borrow_mut()
+        .inject_ecc(world.geometry.active.offset as usize);
+    let outcome = device.boot().unwrap();
+    let BootOutcome::Run { image, state, .. } = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!((image.version, state), (2, BootState::Trial));
+    assert_eq!(device.floor(), 1);
+}
+
 #[test]
 fn downgrade_within_the_same_security_counter_is_allowed() {
     let geometry = layout::<Model>(2048, 6);

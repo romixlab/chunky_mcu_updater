@@ -27,7 +27,7 @@ mod log;
 
 use chunky::descriptor::{Expect, ImageDescriptor, ImageError, Trust, verify_image};
 use chunky::ecc::{EccError, ReadFault, try_read};
-use chunky::floor::{FloorError, raise_floor, read_floor};
+use chunky::floor::{raise_to_confirmed, read_floor};
 use chunky::geometry::{FlashGeometry, Region};
 use chunky::{BootBackend, BootState};
 use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
@@ -251,7 +251,7 @@ where
     let buf = &mut buf[..geometry.chunk as usize];
     let now = switch.swapped().map_err(|_| BootFault)?;
     let floor_now = read_floor(&mut floor, C::WRITE_SIZE, buf).map_err(|_| BootFault)?;
-    let expect = Expect {
+    let mut expect = Expect {
         product_id: config.product_id,
         geometry_id: geometry.id(),
         image_len: geometry.image_len(),
@@ -260,8 +260,8 @@ where
     let trust = config.trust;
     // Everything a switch needs of the other bank, forward or back: this bootloader, and an image that passes
     // every check ACTIVE passes on a boot, the floor included.
-    let mut other_bank = |buf: &mut [u8]| -> Result<Result<(), Rejected>, BootFault> {
-        if let Err(reason) = verify(&mut dfu, &trust, &expect, buf)? {
+    let mut other_bank = |expect: &Expect, buf: &mut [u8]| -> Result<Result<(), Rejected>, BootFault> {
+        if let Err(reason) = verify(&mut dfu, &trust, expect, buf)? {
             return Ok(Err(Rejected::Image(reason)));
         }
         if !same_loader(&mut loader, &mut other_loader, buf)? {
@@ -274,10 +274,24 @@ where
     let mut rejected = None;
     if let Some((index, record)) = log.scan().map_err(|_| BootFault)?.open() {
         let flag = |log: &mut Log<S>, flag| log.set(index, flag).map_err(|_| BootFault);
+        let before_switch = match record.target() {
+            Target::Unset => true,
+            Target::To(target) => target != now,
+            Target::Garbage => false,
+        };
+        if before_switch && !record.tried {
+            // The image that runs until the switch is the confirmed one: nothing is staged while an update is in
+            // flight. No boot may have seen it confirmed yet, so the floor is raised before it judges the other
+            // bank. An ACTIVE that does not verify raises nothing, and the staged image may replace it.
+            if let Ok(confirmed) = verify(&mut active, &trust, &expect, buf)? {
+                expect.floor = raise_to_confirmed(&mut floor, expect.floor, confirmed.security_counter, buf)
+                    .map_err(|_| BootFault)?;
+            }
+        }
         match (record.target(), record.tried) {
             // An update is staged and the switch has not happened: not started, or cut short before the bit
             // took its new value. The other bank is verified every time before the bit is programmed.
-            (Target::Unset, false) => match other_bank(buf)? {
+            (Target::Unset, false) => match other_bank(&expect, buf)? {
                 Ok(()) => {
                     flag(&mut log, Flag::target(!now))?;
                     switch.set_swapped(!now).map_err(|_| BootFault)?;
@@ -288,7 +302,7 @@ where
                     flag(&mut log, Flag::Closed)?;
                 }
             },
-            (Target::To(target), false) if target != now => match other_bank(buf)? {
+            (Target::To(target), false) if target != now => match other_bank(&expect, buf)? {
                 Ok(()) => {
                     switch.set_swapped(target).map_err(|_| BootFault)?;
                     return Ok(BootOutcome::Reset);
@@ -316,7 +330,7 @@ where
                 // The trial is over without a confirmation, or the image on trial does not verify (forged
                 // state, rot): back to the other bank, without running it again.
                 flag(&mut log, Flag::Tried)?;
-                return match (other_bank(buf)?, verdict) {
+                return match (other_bank(&expect, buf)?, verdict) {
                     (Ok(()), _) => {
                         switch.set_swapped(!now).map_err(|_| BootFault)?;
                         Ok(BootOutcome::Reset)
@@ -356,13 +370,7 @@ where
         Ok(image) => image,
         Err(reason) => return Ok(BootOutcome::Recovery { reason }),
     };
-    if image.security_counter > floor_now {
-        match raise_floor(&mut floor, image.security_counter, buf) {
-            // A counter beyond the partition cannot be recorded; the image is signed and stays bootable.
-            Ok(_) | Err(FloorError::Exhausted) => {}
-            Err(FloorError::Flash(_)) => return Err(BootFault),
-        }
-    }
+    raise_to_confirmed(&mut floor, expect.floor, image.security_counter, buf).map_err(|_| BootFault)?;
     Ok(BootOutcome::Run { image, state, rejected })
 }
 

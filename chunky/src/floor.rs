@@ -6,7 +6,8 @@
 //! A unit torn by a power cut either counts already or is written again (zeros over anything is legal on
 //! non-ECC flash; on ECC flash a torn unit faults, reads as zero through [`read_masked`] and counts).
 //!
-//! Only the bootloader writes it, when it sees a confirmed image with a higher security counter.
+//! Only the bootloader writes it, when it sees a confirmed image with a higher security counter: at every boot, and
+//! before it checks a staged image against the floor.
 
 use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
 
@@ -63,4 +64,22 @@ where
         floor += 1;
     }
     Ok(floor)
+}
+
+/// Raises the floor `now` to `counter`, that of a confirmed image, and returns the floor this boot goes on with.
+///
+/// The flash keeps a counter beyond the partition's capacity out; the returned floor has it all the same.
+pub fn raise_to_confirmed<F>(flash: &mut F, now: u32, counter: u32, buf: &mut [u8]) -> Result<u32, F::Error>
+where
+    F: NorFlash,
+    F::Error: EccError,
+{
+    if counter <= now {
+        return Ok(now);
+    }
+    match raise_floor(flash, counter, buf) {
+        // The image is signed and stays bootable.
+        Ok(_) | Err(FloorError::Exhausted) => Ok(counter),
+        Err(FloorError::Flash(e)) => Err(e),
+    }
 }

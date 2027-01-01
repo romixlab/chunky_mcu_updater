@@ -5,6 +5,11 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- The bootloader refuses an older release staged right after a confirm, before any reset raised the floor (SEC-2).
+- SECURITY.md: a power cut in option byte programming can lock an STM32G0; the bank backend assumed otherwise (BOOT-2).
+
 ## [0.13.0] - 2027-01-01
 
 ### Added
