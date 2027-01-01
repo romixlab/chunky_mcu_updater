@@ -5,6 +5,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.14.1] - 2027-01-01
+
 ### Fixed
 
 - Update in place: a power cut before the bootloader runs no longer ends the update, the host asks again (BOOT-6).
