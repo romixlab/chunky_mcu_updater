@@ -5,6 +5,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.13.1] - 2027-01-01
+
 ### Added
 
 - Preset `stm32g0b1ce`: two slots of 234 KB behind a 16 KB bootloader that checks no signature (GEO-2).
