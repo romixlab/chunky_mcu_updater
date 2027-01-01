@@ -28,7 +28,7 @@ IDs are stable: never renumbered, never reused. New ids come from `tpm work clai
   build error when ACTIVE of two slots crosses it, and `payload_from_elf` refuses code behind it in place.
   `embassy_stm32_chip!` reads flash size, erase size, write size and bank layout from embassy-stm32's
   `FLASH_REGIONS`, without a dependency on the HAL. The old presets are worked examples computed this way
-  (F103CB, F103CB with golden, G071RB, G0B1RE one bank / bank swap / with factory, G0B1CE in place, H743ZI, H7A3ZI,
+  (F103CB, F103CB with golden, G071RB, G0B1RE one bank / bank swap / with factory, G0B1CE swap / in place, H743ZI, H7A3ZI,
   RP2354).
   Tests: the layout matrix (every line, sizes, bank modes, profiles, factory, config), 40 real parts against
   embassy-stm32's metadata, compile-fail cases with their messages (`chunky/tests/build_errors`), an update and

@@ -68,15 +68,22 @@ mod two_slots {
 
     /// STM32G0B1RE (512 KB in 2 KB pages) as one bank, embassy-boot swap: 24 KB bootloader, 4 KB STATE, FLOOR,
     /// 226 KB ACTIVE up to the bank border at 256 KB ([`crate::series`] says why), 228 KB DFU, 28 KB spare.
-    ///
-    /// It is the layout of the STM32G0B1CE as well, which has the same flash: a board that keeps 8 KB of settings at
-    /// `0x0807_E000` has them in the spare.
     pub const STM32G0B1RE_LAYOUT: Layout = Layout::checked_for_any_series(
         Chip::single(Line::G0B1, 512 * KB),
         board(Profile::Swap, 24 * KB, 2 * KB),
     );
     /// Geometry of [`STM32G0B1RE_LAYOUT`].
     pub const STM32G0B1RE: FlashGeometry = STM32G0B1RE_LAYOUT.geometry();
+
+    /// STM32G0B1CE, which has the flash of the STM32G0B1RE, embassy-boot swap with a 16 KB bootloader: room for one
+    /// that checks no signature, and 8 KB more for the image. 4 KB STATE, FLOOR, 234 KB ACTIVE up to the bank border,
+    /// 236 KB DFU, 20 KB spare: a board that keeps 8 KB of settings at `0x0807_E000` has them there.
+    pub const STM32G0B1CE_LAYOUT: Layout = Layout::checked_for_any_series(
+        Chip::single(Line::G0B1, 512 * KB),
+        board(Profile::Swap, 16 * KB, 2 * KB),
+    );
+    /// Geometry of [`STM32G0B1CE_LAYOUT`].
+    pub const STM32G0B1CE: FlashGeometry = STM32G0B1CE_LAYOUT.geometry();
 
     /// STM32G0B1RE in dual-bank mode, hardware bank swap (nSWAP_BANK): per 256 KB bank a 24 KB bootloader, a
     /// 230 KB image, and STATE (first bank) or FLOOR (second) in the last page.
@@ -140,12 +147,13 @@ mod two_slots {
     pub const RP2354: FlashGeometry = RP2354_LAYOUT.geometry();
 
     /// Every preset by name, for host tools.
-    pub const PRESETS: [(&str, &FlashGeometry); 10] = [
+    pub const PRESETS: [(&str, &FlashGeometry); 11] = [
         ("stm32f103cb", &STM32F103CB),
         ("stm32f103cb-golden", &STM32F103CB_GOLDEN),
         ("stm32g071rb", &STM32G071RB),
         ("stm32g0b1re", &STM32G0B1RE),
         ("stm32g0b1re-bank", &STM32G0B1RE_BANK),
+        ("stm32g0b1ce", &STM32G0B1CE),
         ("stm32g0b1ce-in-place", &STM32G0B1CE_IN_PLACE),
         ("stm32h743zi", &STM32H743ZI),
         ("stm32h725ig", &STM32H725IG),
@@ -154,13 +162,14 @@ mod two_slots {
     ];
 
     /// Every worked layout by name, those that are layout only included.
-    pub const LAYOUTS: [(&str, &Layout); 11] = [
+    pub const LAYOUTS: [(&str, &Layout); 12] = [
         ("stm32f103cb", &STM32F103CB_LAYOUT),
         ("stm32f103cb-golden", &STM32F103CB_GOLDEN_LAYOUT),
         ("stm32g071rb", &STM32G071RB_LAYOUT),
         ("stm32g0b1re", &STM32G0B1RE_LAYOUT),
         ("stm32g0b1re-bank", &STM32G0B1RE_BANK_LAYOUT),
         ("stm32g0b1re-factory", &STM32G0B1RE_FACTORY_LAYOUT),
+        ("stm32g0b1ce", &STM32G0B1CE_LAYOUT),
         ("stm32g0b1ce-in-place", &STM32G0B1CE_IN_PLACE_LAYOUT),
         ("stm32h743zi", &STM32H743ZI_LAYOUT),
         ("stm32h725ig", &STM32H725IG_LAYOUT),

@@ -36,6 +36,7 @@ fn stm32g071rb_swap() {
 #[test]
 fn stm32g0b1re_swap() {
     updates_and_reverts::<G0, Swap>(chips::STM32G0B1RE);
+    updates_and_reverts::<G0, Swap>(chips::STM32G0B1CE);
 }
 
 #[test]

@@ -5,6 +5,10 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Preset `stm32g0b1ce`: two slots of 234 KB behind a 16 KB bootloader that checks no signature (GEO-2).
+
 ### Fixed
 
 - `ChunkyNode` no longer links number formatting into the firmware: 33 KB less flash on a Cortex-M0+ (NET-3).

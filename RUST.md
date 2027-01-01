@@ -158,7 +158,8 @@ Worked examples (`chunky::chips`, `chunky chips`):
 | STM32F103CB | 1 KB / 1 KB / 16 bit | embassy-boot swap | 52 KB | simulated |
 | STM32F103CB, golden | 1 KB / 1 KB / 16 bit | in place, 16 KB golden image | 90 KB | simulated (BOOT-6) |
 | STM32G071RB | 2 KB / 2 KB / 64 bit + ECC | embassy-boot swap | 52 KB | simulated |
-| STM32G0B1RE, STM32G0B1CE | 2 KB / 2 KB / 64 bit + ECC | embassy-boot swap | 226 KB | simulated; first hardware (HW-1) |
+| STM32G0B1RE | 2 KB / 2 KB / 64 bit + ECC | embassy-boot swap | 226 KB | simulated; first hardware (HW-1) |
+| STM32G0B1CE | 2 KB / 2 KB / 64 bit + ECC | embassy-boot swap, 16 KB bootloader without signatures | 234 KB | simulated |
 | STM32G0B1RE, dual bank | 2 KB / 2 KB / 64 bit + ECC | hardware bank swap | 230 KB | simulated |
 | STM32G0B1RE, factory | 2 KB / 2 KB / 64 bit + ECC | embassy-boot swap + factory slot | 160 KB | layout only (BOOT-7) |
 | STM32G0B1CE, in place | 2 KB / 2 KB / 64 bit + ECC | in place, updater in a 64 KB bootloader | 438 KB, code in the first 192 KB | simulated (BOOT-6) |
