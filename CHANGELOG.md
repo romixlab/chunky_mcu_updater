@@ -7,6 +7,7 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `ChunkyNode` no longer links number formatting into the firmware: 33 KB less flash on a Cortex-M0+ (NET-3).
 - The bootloader refuses an older release staged right after a confirm, before any reset raised the floor (SEC-2).
 - SECURITY.md: a power cut in option byte programming can lock an STM32G0; the bank backend assumed otherwise (BOOT-2).
 
