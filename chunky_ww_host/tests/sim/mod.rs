@@ -71,6 +71,29 @@ pub struct Faults {
     /// Power is cut at this flash operation, counted from the device's start: the app dies without a reply and
     /// the device starts again.
     pub cut_at_op: Option<u64>,
+    /// The device resets, without a reply, after each of these step calls and plan segments, counted together from the
+    /// device's start. The node did what it was asked.
+    pub reset_at_calls: Vec<u32>,
+    /// The device resets at every `begin`, without a reply.
+    pub reset_at_begin: bool,
+    /// What happens at the first `finish`, which the node has done by then.
+    pub at_finish: AtFinish,
+    /// The device does not start again after a reset.
+    pub stays_off: bool,
+    /// Somebody else puts this image into ACTIVE while the device is off after its first reset.
+    pub other_image: Option<Vec<u8>>,
+}
+
+/// What happens at the first `Stage::finish`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AtFinish {
+    /// The reply goes out.
+    #[default]
+    Answers,
+    /// The device resets before the reply.
+    Resets,
+    /// The lossy link is cut before the reply, until the host connects again.
+    LinkCut,
 }
 
 impl Default for Faults {
@@ -81,6 +104,11 @@ impl Default for Faults {
             self_test: SelfTest::Passes(Duration::from_millis(100)),
             lossy: None,
             cut_at_op: None,
+            reset_at_calls: Vec::new(),
+            reset_at_begin: false,
+            at_finish: AtFinish::Answers,
+            stays_off: false,
+            other_image: None,
         }
     }
 }
@@ -205,7 +233,8 @@ async fn connect_once(path: &str) -> Result<DynClient, String> {
 }
 
 /// Reconnects the host as a real one does on USB: waits until the device has reset and enumerated again, then
-/// connects by its serial number (the path). Records what booted.
+/// connects by its serial number (the path). Records what booted. A lossy link that is cut comes back at the first
+/// search, and the device behind it did not reset.
 pub struct Follow<'a> {
     pub device: &'a mut SimB135,
     pub boots: Vec<Boot>,
@@ -222,6 +251,9 @@ impl Follow<'_> {
 
 impl Reconnect for Follow<'_> {
     async fn reconnect(&mut self, _into: BootTarget, timeout: Duration) -> Result<DynClient, String> {
+        if self.device.link.cut.swap(false, Ordering::Relaxed) {
+            return connect(&self.device.path, timeout).await;
+        }
         let boot = tokio::time::timeout(timeout, self.device.boots.recv())
             .await
             .map_err(|_| "the device did not come back".to_string())?
@@ -271,6 +303,17 @@ async fn device_thread(
         if run_app(app, &path, &faults, &link, &mut stop).await == Ended::Stopped {
             return;
         }
+        let (stays_off, other_image) = {
+            let mut faults = faults.lock().unwrap();
+            (faults.stays_off, faults.other_image.take())
+        };
+        if stays_off {
+            _ = stop.recv().await;
+            return;
+        }
+        if let Some(image) = other_image {
+            device.install(&image);
+        }
     }
 }
 
@@ -304,6 +347,8 @@ pub struct App {
     reboot: Option<BootTarget>,
     /// The reply of the call being handled is lost.
     lose_reply: bool,
+    /// The device resets once the call being handled is done.
+    resets: bool,
     begun: bool,
     /// Receive buffer of the `plan` sink.
     plan_credit: SinkCredit,
@@ -332,6 +377,7 @@ impl App {
             faults: faults.clone(),
             reboot: None,
             lose_reply: false,
+            resets: false,
             begun: false,
             plan_credit: plan_credit(),
             link: link.clone(),
@@ -352,6 +398,30 @@ impl App {
         if faults.lose_reply_of_step == Some(index) {
             faults.lose_reply_of_step = None;
             self.lose_reply = true;
+        }
+        drop(faults);
+        self.count_call();
+    }
+
+    /// [`Faults::reset_at_calls`]: called for every step call and plan segment the app took.
+    fn count_call(&mut self) {
+        let taken = self.link.steps.load(Ordering::Relaxed) + self.link.segments.load(Ordering::Relaxed);
+        if self.faults.lock().unwrap().reset_at_calls.contains(&taken) {
+            self.reset();
+        }
+    }
+
+    /// The device resets after this call and does not answer it.
+    fn reset(&mut self) {
+        self.lose_reply = true;
+        self.resets = true;
+    }
+
+    /// What every `begin` meets.
+    fn beginning(&mut self) {
+        self.dirty_dfu();
+        if self.faults.lock().unwrap().reset_at_begin {
+            self.reset();
         }
     }
 
@@ -464,7 +534,7 @@ impl App {
         target: Target,
         header: MaxLen<RefVec<'_, u8>, { ww_dfu::MAX_HEADER_LEN.get() as usize }>,
     ) -> RpcResult<Result<Session, wire_weaver::Error<'_, Error>>> {
-        self.dirty_dfu();
+        self.beginning();
         let begun = self
             .may_update()
             .and_then(|()| self.node.begin(target, &bytes(&header)));
@@ -528,6 +598,12 @@ impl App {
         let finished = self.node.finish();
         let ops = self.flash.ops();
         self.link.finish_op.store(ops, Ordering::Relaxed);
+        let at_finish = std::mem::take(&mut self.faults.lock().unwrap().at_finish);
+        match at_finish {
+            AtFinish::Answers => {}
+            AtFinish::Resets => self.reset(),
+            AtFinish::LinkCut => self.link.cut.store(true, Ordering::Relaxed),
+        }
         self.events(_cx);
         Ready(finished.map_err(Into::into))
     }
@@ -559,7 +635,7 @@ impl App {
         total_len: Bytes<u32>,
         ack_every: AckEvery,
     ) -> RpcResult<Result<Session, wire_weaver::Error<'_, Error>>> {
-        self.dirty_dfu();
+        self.beginning();
         let every = ack_every.value().map_or(0, |b| b.get());
         let begun = self
             .may_update()
@@ -584,6 +660,7 @@ impl App {
             let ops = self.flash.ops();
             self.link.first_segment_op.store(ops, Ordering::Relaxed);
         }
+        self.count_call();
         let ack = self.node.segment(value.offset.get(), &bytes(&value.data));
         if self.flash.is_dead() {
             return;
@@ -724,8 +801,8 @@ async fn serve<K: SessionKey>(
             }
             _ = stop.recv() => return Ended::Stopped,
         }
-        if backend.0.flash.is_dead() {
-            // the power is gone: no Disconnect, the host finds out by itself
+        if backend.0.flash.is_dead() || backend.0.resets {
+            // the power is gone, or the device resets: no Disconnect, the host finds out by itself
             return Ended::Reset(None);
         }
         if let Some(into) = backend.0.reboot.take() {

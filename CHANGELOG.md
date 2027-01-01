@@ -5,6 +5,21 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `chunky_ww_host::stage_two_slots`: `Node::stage` that connects again after a reset or a lost link (NET-2).
+- `Options::max_offline` limits the time without the device in one update; two slots: 10 minutes by default (NET-2).
+- `UpdateError::StillOld`, `MayBeStaged` and `OtherImage` say what a device with two slots runs after a failure (NET-2).
+
+### Changed
+
+- After a lost link `ww chunky flash` prints one `resume` line when the update goes on (NET-2).
+- `UpdateError::Reconnect` reads "connecting again: .." instead of "after the reboot: .." (NET-2).
+
+### Fixed
+
+- `ww chunky flash` goes on by itself when a device with two slots resets during the download (NET-2, NET-3).
+
 ## [0.13.1] - 2027-01-01
 
 ### Added

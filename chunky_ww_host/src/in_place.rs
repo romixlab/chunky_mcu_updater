@@ -10,8 +10,9 @@
 //! 4. `finish` checks the image, `reboot(App)` starts it, and the host waits until the application answers with the new
 //!    version. Only then the kept plan is dropped.
 //!
-//! A link lost on the way is connected again, and the update goes on with the plan at hand. Attempts that bring no
-//! step more are counted ([`field@Options::max_lost`]), so a slow link that works now and then gets there.
+//! A link lost on the way is connected again, and the update goes on with the plan at hand, as with two slots
+//! ([`crate::two_slots`]). Attempts that bring no step more are counted ([`field@Options::max_lost`]), so a slow link
+//! that works now and then gets there.
 //!
 //! Two plans to one image can share a header, and then the updater takes a kept plan for the one of its record. It
 //! notices at the first step that does not fit, or when the image does not verify; the host then reads the manifest.
@@ -19,7 +20,7 @@
 use wire_weaver_client::DynClient;
 use ww_dfu::{BootTarget, NodeInfoOwned, Role};
 
-use crate::transfer::{Board, Update, reopen};
+use crate::transfer::{Board, Transfer, reopen};
 use crate::update::{Event, Node, Options, Reconnect, Report, UpdateError, check_image};
 
 /// Updates a device of one slot to `image` (sealed for the node) and starts it. See the [module docs](self).
@@ -35,36 +36,31 @@ pub async fn flash_in_place(
     progress: &mut dyn FnMut(Event<'_>),
 ) -> Result<Report, UpdateError> {
     let version = check_image(image, &node.info, &node.geometry)?.version;
-    let mut update = Update::new(image, &node, options)?;
-    let board = Board { node, _device: device };
+    let mut transfer = Transfer::new(image, &node, options)?;
+    let board = Board { node, device };
     let board = into_updater(board, reconnect, progress).await.map_err(|e| match e {
         // nothing answers since the reset: the updater is what runs
         UpdateError::Reconnect(_) => waiting(e),
         e => e,
     })?;
-    let (mut board, stats) = update.run(board, reconnect, progress).await.map_err(waiting)?;
+    let mut board = transfer.run(board, reconnect, progress).await.map_err(waiting)?;
 
     progress(Event::Starting);
     board.node.reboot(BootTarget::App).await.map_err(waiting)?;
     let runs = |node: &NodeInfoOwned| node.role == Role::App && node.app.map(|app| app.version.0) == Some(version);
+    let layout = board.close();
     let board = reopen(
-        board,
+        layout,
         reconnect,
         BootTarget::App,
         "the application with the new version",
+        layout.timeouts.reboot,
         runs,
     )
     .await?;
     progress(Event::Back(&board.node.info));
-    if let Some(plans) = &options.plans {
-        plans.forget(image);
-    }
-    Ok(Report {
-        node: board.node.info,
-        stats,
-        plans: update.plans,
-        counts: update.counts,
-    })
+    transfer.forget();
+    Ok(transfer.report(board.node.info))
 }
 
 fn waiting(e: UpdateError) -> UpdateError {
@@ -80,9 +76,16 @@ pub(crate) async fn into_updater(
     if board.node.info.role == Role::App {
         progress(Event::EnteringUpdater);
         board.node.reboot(BootTarget::Updater).await?;
-        board = reopen(board, reconnect, BootTarget::Updater, "the bootloader", |node| {
-            node.role != Role::App
-        })
+        let layout = board.close();
+        let limit = layout.timeouts.reboot;
+        board = reopen(
+            layout,
+            reconnect,
+            BootTarget::Updater,
+            "the bootloader",
+            limit,
+            |node| node.role != Role::App,
+        )
         .await?;
         progress(Event::Back(&board.node.info));
     }

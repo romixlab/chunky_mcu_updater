@@ -3,9 +3,11 @@
 //! B135 (STM32H725IG layout, embassy-boot swap). Delta and full image, a lost reply, DFU changed under the plan,
 //! a trial that never confirms, a revert on purpose; the plan in one stream (`StageBulk`) over USB and over a
 //! slow UDP link that loses and reorders datagrams and is cut for a while, and with power cut at every flash
-//! operation of a bulk apply. [`one_slot`] has the update in place of the simulated B129A.
+//! operation of a bulk apply. [`one_slot`] has the update in place of the simulated B129A, [`resets`] the device that
+//! resets while it receives the image.
 
 mod one_slot;
+mod resets;
 mod sim;
 
 use std::time::Duration;

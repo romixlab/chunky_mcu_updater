@@ -9,7 +9,7 @@ use chunky_ww_host::chunky::geometry::FlashGeometry;
 use chunky_ww_host::chunky_server::{self, Signer, keys};
 use chunky_ww_host::{
     Delivery, Dfu, Event, Node, Options, PlanStore, Reconnect, SealFor, UpdateError, check_image, flash_in_place,
-    reboot_into_trial, seal_for_node, wait_confirmed,
+    reboot_into_trial, seal_for_node, stage_two_slots, wait_confirmed,
 };
 use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
 use clap::{Args, Subcommand, ValueEnum, ValueHint};
@@ -48,6 +48,10 @@ pub enum Command {
     /// A device with one slot reboots into its bootloader, which writes the new firmware over the old one: no trial
     /// and no way back. When that is interrupted, the device waits in its bootloader, and the same command goes on
     /// from where it stopped.
+    ///
+    /// When the device resets or the link is lost on the way, the command finds the device again and goes on by
+    /// itself. It gives up when that happens again and again without progress, or when the device stays away. A device
+    /// with two slots still runs its old firmware then.
     ///
     /// Example: ww dfu flash target/thumbv7em-none-eabihf/release/b135_fw -s 0B135A01
     ///
@@ -483,36 +487,43 @@ async fn flash_one_slot(
 async fn flash_two_slots(
     update: Update,
     no_reboot: bool,
-    mut node: Node,
+    node: Node,
     device: DynClient,
     selection: &Selection,
     meta: &ClientMeta,
 ) -> Result<()> {
     let started = update.started;
-    let mut ui = Ui::default();
-    let report = node.stage(&update.image, &update.options, &mut |e| ui.on(e)).await;
-    ui.done();
-    let report = report?;
-    let s = report.stats;
-    eprintln!(
-        "{} staged in {:.1?}: {} KB over the wire for a {} KB image{}",
-        style("✔").green(),
-        started.elapsed(),
-        s.wire_bytes.div_ceil(1024),
-        s.image_bytes / 1024,
-        match report.plans {
-            1 => String::new(),
-            n => format!(", planned {n} times"),
-        }
-    );
-    if no_reboot {
-        println!("staged: `ww dfu reboot --into app` starts the trial");
-        return Ok(());
-    }
+    // while the device still answers: it may reset at any time from here on
     let mut reconnect = SameDevice::new(selection, meta).await?;
-    drop(device);
-    let back = reboot_into_trial(node, &mut reconnect, &mut |e| ui.on(e)).await;
-    let (node, device) = back.inspect_err(|_| ui.done())?;
+    let mut ui = Ui::default();
+    let staged = stage_two_slots(node, device, &mut reconnect, &update.image, &update.options, &mut |e| {
+        ui.on(e)
+    })
+    .await;
+    ui.done();
+    let (mut node, mut device, report) = staged?;
+    // else the device reset by itself once the image was staged, and has started it already
+    if node.info.boot_state == BootState::Staged {
+        let s = report.stats;
+        eprintln!(
+            "{} staged in {:.1?}: {} KB over the wire for a {} KB image{}",
+            style("✔").green(),
+            started.elapsed(),
+            s.wire_bytes.div_ceil(1024),
+            s.image_bytes / 1024,
+            match report.plans {
+                1 => String::new(),
+                n => format!(", planned {n} times"),
+            }
+        );
+        if no_reboot {
+            println!("staged: `ww dfu reboot --into app` starts the trial");
+            return Ok(());
+        }
+        drop(device);
+        let back = reboot_into_trial(node, &mut reconnect, &mut |e| ui.on(e)).await;
+        (node, device) = back.inspect_err(|_| ui.done())?;
+    }
     let done = if node.info.boot_state == BootState::Trial {
         wait_confirmed(node, device, &mut reconnect, &mut |e| ui.on(e)).await
     } else {
@@ -544,6 +555,8 @@ async fn flash_two_slots(
 struct Ui {
     bar: Option<ProgressBar>,
     spinner: Option<ProgressBar>,
+    /// The link was lost, and the line that says how the update goes on is not printed yet.
+    link_lost: bool,
 }
 
 impl Ui {
@@ -576,10 +589,14 @@ impl Ui {
             }
             Event::Planned { stats, steps, attempt } => {
                 self.done();
+                let (label, which) = match (std::mem::take(&mut self.link_lost), attempt) {
+                    (true, _) => ("resume", " left"),
+                    (false, 1) => ("plan", ""),
+                    (false, _) => ("plan", " (again)"),
+                };
                 eprintln!(
-                    "{} {steps} steps{}: {} chunks copied on the device, {} sent, {} kept, {} blocks erased",
-                    style("plan").bold(),
-                    if attempt > 1 { " (again)" } else { "" },
+                    "{} {steps} steps{which}: {} chunks copied on the device, {} sent, {} kept, {} blocks erased",
+                    style(label).bold(),
                     stats.copied,
                     stats.written,
                     stats.skipped,
@@ -587,9 +604,13 @@ impl Ui {
                 );
             }
             Event::Resumed { from } => {
+                self.link_lost = false;
                 eprintln!("{} the device had this plan up to step {from}", style("resume").bold())
             }
             Event::Sent { done, total } => {
+                if std::mem::take(&mut self.link_lost) {
+                    eprintln!("{} the plan starts from its first step", style("resume").bold());
+                }
                 let bar = self.bar.get_or_insert_with(|| {
                     let bar = ProgressBar::new(total).with_message("send");
                     bar.set_style(
@@ -615,10 +636,14 @@ impl Ui {
                 );
             }
             Event::Verifying => self.spin("the device checks the image".into()),
-            Event::Staged => self.done(),
+            Event::Staged => {
+                self.done();
+                self.link_lost = false;
+            }
             Event::Rebooting => self.spin("rebooting into the trial (the bootloader swaps the images)".into()),
             Event::Back(n) => {
                 self.done();
+                self.link_lost = false;
                 eprintln!(
                     "{} running {}, {}",
                     style("back").bold(),
@@ -630,6 +655,7 @@ impl Ui {
             Event::EnteringUpdater => self.spin("rebooting into the bootloader".into()),
             Event::LinkLost => {
                 self.done();
+                self.link_lost = true;
                 eprintln!("{} the link was lost: connecting again", style("link").yellow());
             }
             Event::Starting => self.spin("starting the new firmware".into()),

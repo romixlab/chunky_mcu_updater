@@ -12,8 +12,7 @@ use chunky::manifest::{ChunkState as ManifestChunk, manifest_header, slot_digest
 use chunky::plan::PLAN_HEADER_LEN;
 use chunky_server::image::read_descriptor_unverified;
 use chunky_server::{
-    ImageBuildError, ImageMeta, Manifest, MemStore, Plan, PlanStats, PlanningError, Policy, Release, Signer,
-    build_image, plan,
+    ImageBuildError, ImageMeta, Manifest, Plan, PlanStats, PlanningError, Policy, Signer, build_image,
 };
 use wire_weaver::prelude::MaxLen;
 use wire_weaver_client::CommonReply;
@@ -31,6 +30,8 @@ use crate::in_place::flash_in_place;
 use crate::plan_store::PlanStore;
 use crate::push::{self, Counts, Start, Stopped, calls};
 use crate::timing::Timeouts;
+use crate::transfer::Transfer;
+use crate::two_slots::stage_two_slots;
 
 /// Why an update did not end with the new image running.
 #[derive(Debug, thiserror::Error)]
@@ -83,8 +84,8 @@ pub enum UpdateError {
     /// Too many replies were lost.
     #[error("{0} replies lost in a row")]
     Lost(u32),
-    /// The device did not come back, or came back as something else.
-    #[error("after the reboot: {0}")]
+    /// The device did not come back after a reset or a lost link.
+    #[error("connecting again: {0}")]
     Reconnect(String),
     /// The device did not reach the state the host waited for.
     #[error("waited {waited:?} for {what}, the device is {state:?}")]
@@ -102,6 +103,26 @@ pub enum UpdateError {
         "{0}. The device now waits in its bootloader and does not run its application. Run the same command again: it goes on from where it stopped"
     )]
     Waiting(Box<UpdateError>),
+    /// The update of a device with two slots stopped before the new image was complete. What the second slot has of it
+    /// stays there for the next update.
+    #[error("{0}. The device still runs its old image. Run the same command again: it sends only what is missing")]
+    StillOld(Box<UpdateError>),
+    /// A device with two slots was lost after it was asked to check the new image, and its answer is not known.
+    #[error(
+        "{0}. The device was checking the new image: it still runs the old one, or has started the new one after a reset. Run the same command again, or look at its status"
+    )]
+    MayBeStaged(Box<UpdateError>),
+    /// The device came back with an image that is neither the old nor the new one: somebody else updates it.
+    #[error(
+        "the device came back with another image than the old or the new one: it runs {}, {state:?}",
+        .version.map_or("no valid image".to_string(), |v| format!("version {v}"))
+    )]
+    OtherImage {
+        /// The version it runs.
+        version: Option<u32>,
+        /// Its boot state. `Staged`: the other image is the one that is staged.
+        state: BootState,
+    },
 }
 
 impl UpdateError {
@@ -194,7 +215,8 @@ pub enum Event<'a> {
     WaitingForConfirm,
     /// One slot: the application was asked to reboot into the updater.
     EnteringUpdater,
-    /// One slot: the link was lost, the host connects again and goes on.
+    /// The link was lost, the host connects again and goes on: with [`Event::Resumed`], with a new plan
+    /// ([`Event::Planned`]), or with [`Event::Back`] or [`Event::Staged`] when the device needs nothing more.
     LinkLost,
     /// One slot: the new image is in and checked, the device was asked to start it.
     Starting,
@@ -213,8 +235,13 @@ pub struct Options {
     pub in_flight: Option<u8>,
     /// Times the host plans again before it gives up (default 3).
     pub max_replans: Option<u32>,
-    /// Lost replies in a row before it gives up (default 8).
+    /// Lost replies in a row before it gives up (default 8). As many lost links in a row, none of which left less to
+    /// send than before, end the update too.
     pub max_lost: Option<u32>,
+    /// Time the host spends without the device in one update, all lost links together, before it gives up. By default
+    /// 10 minutes for a device of two slots and no limit for one of one slot, which has no application to run
+    /// meanwhile. One search takes [`Timeouts::reboot`] at most.
+    pub max_offline: Option<Duration>,
     /// How the plan travels.
     pub delivery: Delivery,
     /// Where the plan of an update in place is kept, for a host process that goes on after this one stopped. `None`:
@@ -650,13 +677,24 @@ impl Node {
 
     /// Puts `image` (sealed, as long as ACTIVE) into DFU and stages it: plan against what the node holds, send the
     /// steps, verify. Plans again when the node finds its manifest changed under the plan. For a node of two slots:
-    /// one of one slot answers `Unsupported`, [`flash_in_place`] updates it.
+    /// one of one slot answers `Unsupported`, [`flash_in_place`] updates it. A lost link is an error here:
+    /// [`stage_two_slots`] connects again.
     pub async fn stage(
         &mut self,
         image: &[u8],
         options: &Options,
         progress: &mut dyn FnMut(Event<'_>),
     ) -> Result<Report, UpdateError> {
+        self.check_two_slots(image)?;
+        let mut transfer = Transfer::new(image, self, options)?;
+        while !transfer.attempt(self, progress).await? {}
+        progress(Event::Staged);
+        Ok(transfer.report(self.info.clone()))
+    }
+
+    /// Refuses what cannot be staged on this node: it takes no update in its application, has one slot, or `image` is
+    /// not for it.
+    pub(crate) fn check_two_slots(&self, image: &[u8]) -> Result<(), UpdateError> {
         if !self.info.offers.stage {
             return Err(UpdateError::NoStage {
                 profile: self.info.profile,
@@ -668,59 +706,7 @@ impl Node {
                 error: Error::Unsupported,
             });
         }
-        check_image(image, &self.info, &self.geometry)?;
-        let mut store = MemStore::default();
-        let release = Release::add(image, &self.geometry, &mut store)?;
-        let sending = self.sending(options).await?;
-        let max_replans = options.max_replans();
-        let mut counts = Counts::default();
-        let mut plans = 0;
-        loop {
-            plans += 1;
-            let manifest = self.read_manifest(None, progress).await?;
-            let plan = plan(&self.geometry, &manifest, &release, &store, &options.policy)?;
-            progress(Event::Planned {
-                stats: &plan.stats,
-                steps: plan.steps.len() as u32,
-                attempt: plans,
-            });
-            match self
-                .send_plan(&plan, Start::Anew, &sending, &mut counts, progress)
-                .await?
-            {
-                Ok(()) => {}
-                Err(Stopped::Replan(error)) => {
-                    if plans > max_replans {
-                        return Err(UpdateError::Replans(plans));
-                    }
-                    progress(Event::Replanning(error));
-                    self.abort().await?;
-                    continue;
-                }
-                Err(stopped) => return Err(stopped.into()),
-            }
-            progress(Event::Verifying);
-            let state = match self.finish(sending.max_lost).await {
-                Ok(state) => state,
-                Err(CallError::Device(e @ Error::VerifyFailed)) if plans <= max_replans => {
-                    progress(Event::Replanning(e));
-                    BootState::Confirmed
-                }
-                Err(e) => return Err(UpdateError::call("Stage::finish")(e)),
-            };
-            if state != BootState::Staged {
-                // the image did not verify: DFU holds something else than the plan said, read it again
-                continue;
-            }
-            progress(Event::Staged);
-            self.refresh().await?;
-            return Ok(Report {
-                node: self.info.clone(),
-                stats: plan.stats,
-                plans,
-                counts,
-            });
-        }
+        check_image(image, &self.info, &self.geometry).map(|_| ())
     }
 
     /// `Stage::finish`, through up to `max_lost` lost replies: a resent finish answers the state again.
@@ -904,7 +890,8 @@ pub async fn wait_confirmed(
 }
 
 /// The whole update: stage `image` (sealed for the node), reboot into the trial, wait for the device's confirm. A
-/// device of one slot is updated by [`flash_in_place`].
+/// device of one slot is updated by [`flash_in_place`]. A device that resets during the download is found again and the
+/// download goes on ([`stage_two_slots`]).
 /// The report's node says how it ended: `boot_state` `Confirmed` and `app_version` the new version, or the old
 /// image running again (`Reverted`) and `last_result` saying why.
 pub async fn flash(
@@ -914,14 +901,19 @@ pub async fn flash(
     options: &Options,
     progress: &mut dyn FnMut(Event<'_>),
 ) -> Result<Report, UpdateError> {
-    let mut node = Node::open(&device, options.geometry, options.timeouts).await?;
+    let node = Node::open(&device, options.geometry, options.timeouts).await?;
     progress(Event::Node(&node.info));
     if node.info.profile == Profile::InPlace {
         return flash_in_place(node, device, reconnect, image, options, progress).await;
     }
-    let staged = node.stage(image, options, progress).await?;
-    drop(device);
-    let (node, device) = reboot_into_trial(node, reconnect, progress).await?;
+    let (node, device, staged) = stage_two_slots(node, device, reconnect, image, options, progress).await?;
+    let (node, device) = if node.info.boot_state == BootState::Staged {
+        drop(device);
+        reboot_into_trial(node, reconnect, progress).await?
+    } else {
+        // it reset by itself once the image was staged
+        (node, device)
+    };
     let (node, _device) = if node.info.boot_state == BootState::Trial {
         wait_confirmed(node, device, reconnect, progress).await?
     } else {
