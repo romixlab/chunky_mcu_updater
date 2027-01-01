@@ -17,10 +17,11 @@
 //! Two plans to one image can share a header, and then the updater takes a kept plan for the one of its record. It
 //! notices at the first step that does not fit, or when the image does not verify; the host then reads the manifest.
 
+use tokio::time::Instant;
 use wire_weaver_client::DynClient;
 use ww_dfu::{BootTarget, NodeInfoOwned, Role};
 
-use crate::transfer::{Board, Transfer, reopen};
+use crate::transfer::{Board, POLL, Transfer, reopen};
 use crate::update::{Event, Node, Options, Reconnect, Report, UpdateError, check_image};
 
 /// Updates a device of one slot to `image` (sealed for the node) and starts it. See the [module docs](self).
@@ -67,7 +68,8 @@ fn waiting(e: UpdateError) -> UpdateError {
     UpdateError::Waiting(Box::new(e))
 }
 
-/// The device in its updater: as it is, or after a reboot when its application answers.
+/// The device in its updater: as it is, or after a reboot when its application answers. A power cut before the updater
+/// runs takes the request with it: the application answers again and is asked again.
 pub(crate) async fn into_updater(
     mut board: Board,
     reconnect: &mut impl Reconnect,
@@ -75,18 +77,25 @@ pub(crate) async fn into_updater(
 ) -> Result<Board, UpdateError> {
     if board.node.info.role == Role::App {
         progress(Event::EnteringUpdater);
-        board.node.reboot(BootTarget::Updater).await?;
-        let layout = board.close();
-        let limit = layout.timeouts.reboot;
-        board = reopen(
-            layout,
-            reconnect,
-            BootTarget::Updater,
-            "the bootloader",
-            limit,
-            |node| node.role != Role::App,
-        )
-        .await?;
+        let limit = board.node.timeouts.reboot;
+        let deadline = Instant::now() + limit;
+        while board.node.info.role == Role::App {
+            board.node.reboot(BootTarget::Updater).await?;
+            let layout = board.close();
+            let left = deadline.saturating_duration_since(Instant::now());
+            board = reopen(layout, reconnect, BootTarget::Updater, "the bootloader", left, |_| true).await?;
+            if board.node.info.role != Role::App {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(UpdateError::Timeout {
+                    what: "the bootloader",
+                    waited: limit,
+                    state: board.node.info.boot_state,
+                });
+            }
+            tokio::time::sleep(POLL).await;
+        }
         progress(Event::Back(&board.node.info));
     }
     if !board.node.info.offers.stage {

@@ -5,7 +5,7 @@
 //! The two firmwares answer at different paths, as a board on a CAN bus may have another node id in its bootloader.
 //! [`FindAgain`] looks the path up in the board, which stands in for the search by unique id.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -33,6 +33,8 @@ pub struct OneSlotBoard {
     device: &'static Device<G0, InPlace>,
     /// Where the firmware that runs now answers.
     path: Rc<RefCell<String>>,
+    /// Resets into the updater that a power cut still turns into a plain start.
+    lost_requests: Rc<Cell<u32>>,
     link: Arc<LinkState>,
     _stop: mpsc::UnboundedSender<()>,
 }
@@ -48,6 +50,7 @@ impl OneSlotBoard {
             device.install(image);
         }
         let path = Rc::new(RefCell::new(String::new()));
+        let lost_requests = Rc::new(Cell::new(0));
         let link = Arc::new(LinkState::default());
         let (stop_tx, stop) = mpsc::unbounded_channel();
         let faults = Faults {
@@ -58,6 +61,7 @@ impl OneSlotBoard {
             device,
             format!("chunky/{name}"),
             path.clone(),
+            lost_requests.clone(),
             faults,
             link.clone(),
             stop,
@@ -65,6 +69,7 @@ impl OneSlotBoard {
         Self {
             device,
             path,
+            lost_requests,
             link,
             _stop: stop_tx,
         }
@@ -78,6 +83,12 @@ impl OneSlotBoard {
     /// Cuts the power at the flash operation `ops` from now; the board starts again at once.
     pub fn cut_power_after(&self, ops: u64) {
         self.device.flash.borrow_mut().cut_after(ops, ops);
+    }
+
+    /// Cuts the power after each of the next `count` resets into the updater, before the updater reads the request:
+    /// the board starts as after any power cut.
+    pub fn lose_requests(&self, count: u32) {
+        self.lost_requests.set(count);
     }
 
     /// Makes the first unit of the progress record unreadable.
@@ -107,6 +118,7 @@ async fn run(
     device: &'static Device<G0, InPlace>,
     name: String,
     path: Rc<RefCell<String>>,
+    lost_requests: Rc<Cell<u32>>,
     faults: Faults,
     link: Arc<LinkState>,
     mut stop: mpsc::UnboundedReceiver<()>,
@@ -137,6 +149,10 @@ async fn run(
         *path.borrow_mut() = at.clone();
         match run_app(app, &at, &faults, &link, &mut stop).await {
             Ended::Stopped => return,
+            Ended::Reset(Some(BootTarget::Updater)) if lost_requests.get() > 0 => {
+                lost_requests.set(lost_requests.get() - 1);
+                asked = None;
+            }
             Ended::Reset(into) => asked = into,
         }
     }
