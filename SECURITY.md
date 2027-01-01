@@ -217,7 +217,8 @@ the plan rules, and what it does not change:
   failed session is over: nothing more is accepted until a new `begin`, and `finish` answers the failure. Staging
   is `finish`, the same check of the whole image as for steps. The `event` stream carries progress only, bounded
   to `EVENTS_MAX` queued events. On the host, `plan_ack` and `resume_byte` only say where to send from: a
-  node that lies about them costs the host resends, bounded by `max_lost`, and never changes what is sent.
+  node that lies about them costs the host resends, bounded by `max_lost`, and never changes what is sent. A device
+  that answers after a lost link is asked for its chunk hashes before the host takes an image for staged or running.
 - **Resends.** A call for a step already run is answered `Ok` only when it is one of the last `RESEND_WINDOW`
   steps, it is exactly that step (op, chunks, hash) and, for a program, the chunk in DFU still has that hash; a
   resent piece only when its bytes are the ones in the chunk (or in DFU). No resend makes a flash operation.

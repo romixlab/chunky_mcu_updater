@@ -250,6 +250,13 @@ Design: [SECURITY.md](SECURITY.md).
   `ww-chunky` binary over it; wire_weaver's `ww dfu status/confirm/revert` (CLT-33). Open: the version
   from the ELF (ww_firmware_info's summary is not in the ELF as data), the known-ACTIVE digest shortcut
   unused by `stage`, measuring on the B135 (erase stall, swap time).
+  Two slots: a reset or a lost link during the download does not end `flash`. `stage_two_slots` finds the device again
+  (`BootTarget::App`), offers the same plan header, and plans again when the device lost the session with its RAM; such
+  a plan does not count against `max_replans`. Before that it looks at what the device runs: the new image staged, on
+  trial, confirmed or reverted (lost after `finish`) ends the download, a foreign image is `OtherImage`. Limits:
+  `max_lost` lost links in a row that left no less to send, `Timeouts::reboot` per search, `max_offline` (10 minutes)
+  for all searches. Then `StillOld` names the cause and says that the old image runs, or `MayBeStaged` after `finish`.
+  The loop is `transfer.rs`, shared with one slot. Tests: `tests/resets`. Open: on hardware (B129A over CAN).
   One slot (BOOT-6): `flash` turns to `flash_in_place`. It reboots the application into its updater, finds the device
   again, sends the plan, and waits for the application with the new version. After a lost link or a power cut it goes
   on with the plan at hand, from the ERASE that `begin` answers. `PlanStore` keeps the plan on disk under the hash of
@@ -270,11 +277,11 @@ Design: [SECURITY.md](SECURITY.md).
   operation, hostile streams and bulk calls (`fuzz.rs`). Host: `Node::stage` sends by `Delivery` (`Auto`: bulk
   when the node offers it and `limits` took `BULK_RTT`, 20 ms, or more; CLI `--send`); `chunky_ww_host::bulk`
   streams segments of `max_piece` on the `plan` credit sink (it resends what the link lost), reads `plan_ack`
-  (Gap or a lost session: `begin_bulk` again, resuming at `resume_byte`; NotBlank, SourceMismatch, Ecc: plan
-  again); reads (node, manifest, limits, boot state) are retried on a lost reply. e2e on the simulated B135
+  (Gap: `begin_bulk` again, resuming at `resume_byte`; a session lost with a reset: NET-2 plans again; NotBlank,
+  SourceMismatch, Ecc: plan again); reads (node, manifest, limits, boot state) are retried on a lost reply. e2e on the simulated B135
   (`chunky_ww_host/tests/e2e.rs`): bulk over USB, a replan, a slow UDP link losing and swapping datagrams, a link
-  cut for a second, a power cut at every flash operation of the apply with the host starting over. The ww_stdlib
-  transcripts are the spec: `chunky_follows_the_2c_app_bulk_transcript` runs `2C-APP-BULK`'s call sequence (a
+  cut for a second, a power cut at every flash operation of the apply, resets in the download
+  (`tests/resets`). The ww_stdlib transcripts are the spec: `chunky_follows_the_2c_app_bulk_transcript` runs `2C-APP-BULK`'s call sequence (a
   host restart mid-stream, the sink's session continued, `plan_ack` Complete, events) on chunky's node. Open:
   on hardware with B135 (vb135 BOOT-2), a link with a seconds-long round trip.
 

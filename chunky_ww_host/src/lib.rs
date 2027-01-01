@@ -10,6 +10,10 @@
 //! device's own confirm, or its revert. Each step is public for tools that want them one at a time; [`Event`]s
 //! feed a progress bar.
 //!
+//! [`flash`] goes on when the device resets or the link is lost during the download: [`stage_two_slots`] is
+//! [`Node::stage`] with a [`Reconnect`]. It offers the same plan again, or plans again when the device lost the session,
+//! within [`field@Options::max_lost`] and [`field@Options::max_offline`].
+//!
 //! A device of one slot takes another way, [`flash_in_place`], which [`flash`] turns to by itself: the application
 //! reboots into its updater, the updater writes the new image over the old one, and the host waits until the new
 //! application answers. A [`PlanStore`] in [`Options::plans`] lets a new process go on where the last one stopped.
@@ -34,12 +38,15 @@ pub mod in_place;
 pub mod plan_store;
 pub mod push;
 pub mod timing;
+mod transfer;
+pub mod two_slots;
 pub mod update;
 
 pub use client::Dfu;
 pub use in_place::flash_in_place;
 pub use plan_store::PlanStore;
 pub use timing::{Timeouts, max_erase_time};
+pub use two_slots::stage_two_slots;
 pub use update::{
     BULK_RTT, Delivery, Event, Node, Options, Reconnect, Report, SealFor, UpdateError, check_image, flash,
     preset_geometry, reboot_into_trial, scheme, seal_for_node, wait_confirmed,

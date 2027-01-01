@@ -31,7 +31,8 @@ enum Sent {
 
 /// Streams `body` (the plan after its `header`) to the node, resuming after a lost link up to `max_lost` times.
 /// `progress` hears how far the node has the body ([`Event::Sent`], in bytes) and the step a resumed session goes
-/// on from. With [`Start::Kept`] nothing is sent to a node that has no record of the plan.
+/// on from. With [`Start::Kept`], or once segments were sent, nothing more is sent to a node that has no record of the
+/// plan.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn push_bulk(
     bulk: &StageBulk,
@@ -50,12 +51,12 @@ pub(crate) async fn push_bulk(
     let total = u32::try_from(body.len()).map_err(|_| Stopped::Device(Error::OutOfRange))?;
     let max_piece = max_piece.clamp(1, usize::from(ww_dfu::MAX_PIECE_LEN.get()));
     let mut lost = 0;
+    let calls = counts.calls;
     loop {
         let session = begin(bulk, stage, &header, total, timeouts, &mut lost, max_lost).await?;
         if start == Start::Kept && !session.resumed {
             return Err(Stopped::NotKept);
         }
-        start = Start::Anew;
         if session.resumed {
             progress(Event::Resumed {
                 from: session.resume_step.get(),
@@ -70,6 +71,10 @@ pub(crate) async fn push_bulk(
             Ok(Sent::Done) => return Ok(()),
             Ok(Sent::Again) => {}
             Err(e) => return Err(e),
+        }
+        // a node that took segments and has no session any more has reset: its flash is not what the plan began on
+        if counts.calls > calls {
+            start = Start::Kept;
         }
         lost += 1;
         counts.resends += 1;
