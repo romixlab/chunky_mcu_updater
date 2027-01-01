@@ -28,7 +28,7 @@ IDs are stable: never renumbered, never reused. New ids come from `tpm work clai
   build error when ACTIVE of two slots crosses it, and `payload_from_elf` refuses code behind it in place.
   `embassy_stm32_chip!` reads flash size, erase size, write size and bank layout from embassy-stm32's
   `FLASH_REGIONS`, without a dependency on the HAL. The old presets are worked examples computed this way
-  (F103CB, F103CB with golden, G071RB, G0B1RE one bank / bank swap / with factory, G0B1CE in place, H743ZI, H7A3ZI,
+  (F103CB, F103CB with golden, G071RB, G0B1RE one bank / bank swap / with factory, G0B1CE swap / in place, H743ZI, H7A3ZI,
   RP2354).
   Tests: the layout matrix (every line, sizes, bank modes, profiles, factory, config), 40 real parts against
   embassy-stm32's metadata, compile-fail cases with their messages (`chunky/tests/build_errors`), an update and
@@ -103,7 +103,8 @@ Design: [SECURITY.md](SECURITY.md).
   Before the seal, refusals that need no key on the raw bytes (magic, format, scheme, reserved, image length),
   so junk never costs a signature verification (a counting `SealCheck` test).
 - ✅ **SEC-2 version-floor** — unary write-once counter in its own partition, raised only by the bootloader when an
-  image is confirmed, enforced on every path that picks an image; robust against a single flipped bit.
+  image is confirmed, enforced on every path that picks an image; robust against a single flipped bit. Raised before
+  a staged image is checked, so an older release staged right after a confirm is refused too.
 - 📋 **SEC-3 release-key-handling** — private key on a hardware key, signing apart from building; two key slots
   and a revocation counter; test keys cannot verify on a release build; the signer refuses counters the floor
   cannot hold.
@@ -406,7 +407,8 @@ Design: [SECURITY.md](SECURITY.md).
   every DFU block even when little changed: no airtime (COPY), but one erase cycle per block per update, on top of
   the swap's two. Inherent to the swap backend; the bank and boot ROM backends do not have it.
 - The bank backend rests on one thing the simulator assumes and does not prove: a power cut during option byte
-  programming leaves the old or the new SWAP_BANK value (HW-2). Every other cut is swept.
+  programming leaves the old or the new SWAP_BANK value (HW-2). Every other cut is swept. On the STM32G0 the
+  assumption is wrong: such a cut can lock the chip for good (SECURITY.md "Bank swap").
 - SWAP_BANK moves the whole bank, the bootloader's sector too: the bootloader must be in both banks, the same
   bytes, both write-protected (SEC-6). `chunky_bank` refuses to switch when the copies differ.
 - Bank backend: a power cut during the trial boot spends the trial (as on the swap backend); the server offers

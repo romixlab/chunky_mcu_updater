@@ -513,12 +513,16 @@ where
     /// `Stage::limits`.
     pub fn limits(&self) -> StageLimits {
         let limits = self.config.limits;
+        // no `expect` on the `Result`: the text of its error takes 30 KB of flash, `f64` formatting included
+        let Ok(in_flight) = Fixed::try_new(limits.in_flight) else {
+            unreachable!("Node::new checked it is not zero")
+        };
         StageLimits {
             max_piece: u16::try_from(limits.max_piece)
                 .ok()
                 .and_then(|n| Fixed::try_new(n).ok())
                 .expect("Node::new checked 1..=MAX_PIECE_LEN"),
-            in_flight: Fixed::try_new(limits.in_flight).expect("Node::new checked it is not zero"),
+            in_flight,
             live: true,
             stored: false,
             plan_area: None.into(),

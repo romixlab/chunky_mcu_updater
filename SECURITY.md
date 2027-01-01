@@ -100,7 +100,12 @@ bit is programmed". What is particular to it:
   write (a compromised application can write any) close the request; they do not start a switch. A log that
   is lost means "nothing in flight": the device boots what it runs.
 - **What the simulator assumes**: a power cut during option byte programming leaves the old or the new bit,
-  nothing else. To be confirmed on hardware (HW-2).
+  nothing else. On the H7 that is to be confirmed on hardware (HW-2). **On the STM32G0 it is wrong**: after a power
+  loss or a reset in the option byte change the chip loads mismatch values, which "force a secure configuration that
+  might permanently lock the device" (RM0444 Rev 6, 3.4.2): RDP level 1 and PCROP over all of the memory. On silicon
+  revision A also BOOT_LOCK is set and debug access is lost (ES0548 Rev 4, 2.2.9). No bootloader can repair that. Use
+  the bank backend on a G0B1 only where the supply and the reset line cannot fail during an update, and the swap
+  backend, which writes no option byte, everywhere else.
 
 ## One slot, in place
 
@@ -137,6 +142,9 @@ have been written to zero (`chunky/src/floor.rs`). It only goes up, one write un
 
 - The **bootloader is the only writer**. It raises the floor to the security counter of the image in ACTIVE
   when that image is confirmed, never while it is on trial, so a trial that fails can still revert.
+- **A staged image never meets a floor that is behind.** Before the bootloader checks a staged image it verifies
+  ACTIVE and raises the floor to it, also when no boot has seen ACTIVE confirmed yet. An older release staged right
+  after a confirm is refused at the next reset.
 - Every check in the table above refuses an image whose counter is below the floor, on every path that picks an
   image: plan, swap, boot, revert. There is no path that boots "the other image" unchecked.
 - One flipped bit in an erased unit cannot raise the floor (a unit counts when more than half its bits are
@@ -219,8 +227,8 @@ the plan rules, and what it does not change:
   back at an ERASE.
 - **The floor.** `begin` checks the image against `max(floor, counter of the running image)` once the running
   image is confirmed, so a host cannot use the time between a confirm and the next reset, when the bootloader
-  has not yet raised the floor, to stage an older release through this node (the bootloader side of that window
-  is P2625#21oct-1148).
+  has not yet raised the floor, to stage an older release through this node. The bootloader closes the same window
+  for an application that stages behind the node's back ("The version floor").
 - **Boot state.** `confirm` writes only on the trial image; `revert` on the trial image only refuses later
   confirms (the next reset reverts), on a staged one it withdraws it before the switch starts.
 - **Garbage.** Hostile call sequences, bulk calls among them, and hostile bulk streams (truncated, oversized,
@@ -281,6 +289,10 @@ talk to the device.** Whoever reaches the update channel can install any firmwar
 and a counter at or above the floor. Use it only where that channel is physically yours.
 
 Flash saved by leaving the verifier out, per family: to be measured (SEC-8).
+
+The preset `stm32g0b1ce` is for unsigned images only: its bootloader region is 16 KB, and a swap bootloader without the
+verifier takes 13 KB of them. A device that is to check signatures later starts with `stm32g0b1re` (24 KB), because a
+change of the layout moves every partition and needs a debug probe.
 
 ## Keys
 

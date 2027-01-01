@@ -254,6 +254,25 @@ fn the_old_release_in_the_other_bank_is_no_way_back_below_the_floor() {
     );
 }
 
+/// The same before the bootloader has seen the new release confirmed: the stored floor still is the old release's.
+#[test]
+fn the_old_release_staged_right_after_a_confirm_is_refused() {
+    let world = world();
+    let device = booted(&world);
+    stage_new(&world, &device);
+    assert_eq!(running(&device), (2, BootState::Trial, None));
+    device.confirm().unwrap();
+    assert_eq!(device.floor(), 1, "no boot has seen the new release confirmed yet");
+    assert!(device.dump(world.geometry.dfu) == world.old);
+    device.mark_staged_unchecked().unwrap();
+    assert_eq!(
+        running(&device),
+        (2, BootState::Confirmed, Some(Rejected::Image(ImageError::RolledBack)))
+    );
+    assert_eq!(device.floor(), 2);
+    assert!(device.flash.borrow().swapped());
+}
+
 #[test]
 fn the_bit_is_not_programmed_when_the_other_bank_has_another_bootloader() {
     let world = world();

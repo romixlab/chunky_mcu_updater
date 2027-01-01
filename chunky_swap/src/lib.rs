@@ -4,7 +4,8 @@
 //!
 //! - [`boot`], the bootloader's decision: a staged image is verified before the swap starts, ACTIVE is verified
 //!   on every boot (signature, product, geometry, version floor), a trial image that does not verify is reverted
-//!   on the spot, and the floor is raised once an image is confirmed.
+//!   on the spot, and the floor is raised once an image is confirmed: at the latest before an image staged by it
+//!   is checked against the floor.
 //! - [`SwapUpdater`], the application's [`BootBackend`]: mark staged, confirm, and tell "staged" from "trial".
 //! - Every read goes through [`Masked`], so a word torn by a power cut on ECC flash reads as zero instead of
 //!   faulting: a torn progress word counts as written, a torn magic as absent.
@@ -18,7 +19,7 @@
 
 use chunky::descriptor::{Expect, ImageDescriptor, ImageError, Trust, verify_image};
 use chunky::ecc::{EccError, Masked};
-use chunky::floor::{FloorError, raise_floor, read_floor};
+use chunky::floor::{raise_to_confirmed, read_floor};
 use chunky::geometry::FlashGeometry;
 use chunky::{BootBackend, BootState};
 use embassy_boot::{BlockingFirmwareState, BootLoader, BootLoaderConfig, State};
@@ -132,14 +133,31 @@ where
     Ok(progress_invalid || first_step_done)
 }
 
+/// Verifies an image slot. A flash failure is a fault; anything wrong with the image is a verdict.
+fn verify<F>(
+    flash: &mut F,
+    trust: &Trust,
+    expect: &Expect,
+    buf: &mut [u8],
+) -> Result<Result<ImageDescriptor, ImageError>, BootFault>
+where
+    F: ReadNorFlash,
+    F::Error: EccError,
+{
+    match verify_image(flash, trust, expect, buf) {
+        Err(ImageError::Flash) => Err(BootFault),
+        verdict => Ok(verdict),
+    }
+}
+
 /// The bootloader's whole decision. Call it once per reset, then jump to ACTIVE on [`BootOutcome::Run`].
 ///
 /// `buf` is scratch of one chunk. The four partitions are handles on the same flash; `active` and `dfu` are
 /// the image-sized partitions of the geometry (DFU one erase unit longer).
 pub fn boot<A, D, S, C>(
     config: &BootConfig,
-    active: A,
-    dfu: D,
+    mut active: A,
+    mut dfu: D,
     state: S,
     mut floor: C,
     buf: &mut [u8],
@@ -157,31 +175,17 @@ where
     let geometry = config.geometry;
     let buf = &mut buf[..geometry.chunk as usize];
     let floor_now = read_floor(&mut floor, C::WRITE_SIZE, buf).map_err(|_| BootFault)?;
-    let expect = Expect {
+    let mut expect = Expect {
         product_id: config.product_id,
         geometry_id: geometry.id(),
         image_len: geometry.image_len(),
         floor: floor_now,
     };
-    let verify =
-        |flash: &mut dyn FnMut(&mut [u8]) -> Result<ImageDescriptor, ImageError>, buf: &mut [u8]| match flash(buf) {
-            Err(ImageError::Flash) => Err(BootFault),
-            other => Ok(other),
-        };
-    let mut verify_active = {
-        let mut active = active.clone();
-        let trust = config.trust;
-        move |buf: &mut [u8]| verify_image(&mut active, &trust, &expect, buf)
-    };
-    let mut verify_dfu = {
-        let mut dfu = dfu.clone();
-        let trust = config.trust;
-        move |buf: &mut [u8]| verify_image(&mut dfu, &trust, &expect, buf)
-    };
+    let trust = config.trust;
 
     let mut loader = BootLoader::new(BootLoaderConfig {
-        active: Masked(active),
-        dfu: Masked(dfu),
+        active: Masked(active.clone()),
+        dfu: Masked(dfu.clone()),
         state: Guarded::new(state.clone()),
     });
     let mut rejected = None;
@@ -190,7 +194,16 @@ where
     // images, so there is nothing to verify until it is done; ACTIVE is verified below either way.
     let staged =
         loader.read_state(buf).map_err(|_| BootFault)? == State::Swap && !swap_started(&mut Masked(state.clone()))?;
-    if staged && let Err(reason) = verify(&mut verify_dfu, buf)? {
+    if staged {
+        // The image that runs until the swap is the confirmed one: an application stages nothing while on trial.
+        // No boot may have seen it confirmed yet, so the floor is raised before it judges the staged image.
+        // An ACTIVE that does not verify raises nothing, and the staged image may replace it.
+        if let Ok(confirmed) = verify(&mut active, &trust, &expect, buf)? {
+            expect.floor =
+                raise_to_confirmed(&mut floor, expect.floor, confirmed.security_counter, buf).map_err(|_| BootFault)?;
+        }
+    }
+    if staged && let Err(reason) = verify(&mut dfu, &trust, &expect, buf)? {
         rejected = Some(reason);
         let mut word = [0; MAX_WRITE_SIZE];
         BlockingFirmwareState::new(Guarded::new(state.clone()), &mut word[..S::WRITE_SIZE])
@@ -200,14 +213,14 @@ where
 
     loader.prepare_boot(buf).map_err(|_| BootFault)?;
     let mut now = loader.read_state(buf).map_err(|_| BootFault)?;
-    let mut verdict = verify(&mut verify_active, buf)?;
+    let mut verdict = verify(&mut active, &trust, &expect, buf)?;
 
     if let (Err(reason), State::Swap) = (verdict, &now) {
         // The image on trial does not verify (forged boot state, rot): revert without running it.
         rejected = Some(reason);
         loader.prepare_boot(buf).map_err(|_| BootFault)?;
         now = loader.read_state(buf).map_err(|_| BootFault)?;
-        verdict = verify(&mut verify_active, buf)?;
+        verdict = verify(&mut active, &trust, &expect, buf)?;
     }
 
     let image = match verdict {
@@ -219,12 +232,8 @@ where
         State::Revert => BootState::Reverted,
         State::Boot | State::DfuDetach => BootState::Confirmed,
     };
-    if state != BootState::Trial && image.security_counter > floor_now {
-        match raise_floor(&mut floor, image.security_counter, buf) {
-            // A counter beyond the partition cannot be recorded; the image is signed and stays bootable.
-            Ok(_) | Err(FloorError::Exhausted) => {}
-            Err(FloorError::Flash(_)) => return Err(BootFault),
-        }
+    if state != BootState::Trial {
+        raise_to_confirmed(&mut floor, expect.floor, image.security_counter, buf).map_err(|_| BootFault)?;
     }
     Ok(BootOutcome::Run { image, state, rejected })
 }
