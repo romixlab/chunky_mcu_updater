@@ -255,6 +255,22 @@ async fn a_power_cut_in_the_middle_goes_on() {
     .await;
 }
 
+/// Power lost between the application's reset and the updater: the old application answers again, and is asked again.
+#[tokio::test(start_paused = true)]
+async fn a_power_cut_before_the_updater_runs_asks_again() {
+    with_board(async {
+        let (old, new) = (image(&old_payload(), 1), image(&new_payload(), 2));
+        let board = board("power-request", Some(&old));
+        board.lose_requests(2);
+        let (report, seen) = host(&board, AfterCut::GoesOn, &new, &options(Delivery::Steps)).await;
+        assert_eq!(report.unwrap().plans, 1);
+        assert_eq!(seen.entered_updater, 1, "told once, however often it asks");
+        assert_eq!(seen.links_lost, 0);
+        assert_runs(&board, &new, 2).await;
+    })
+    .await;
+}
+
 /// Wherever the power goes, also before the first erase and inside the progress record, the update ends well.
 #[tokio::test(start_paused = true)]
 async fn a_power_cut_at_the_first_operations_goes_on() {

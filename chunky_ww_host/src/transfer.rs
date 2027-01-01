@@ -26,7 +26,7 @@ use crate::two_slots;
 use crate::update::{Event, Node, Options, Reconnect, Report, UpdateError};
 
 /// Between two looks at a device that answers, but not yet as what the host waits for.
-const POLL: Duration = Duration::from_millis(200);
+pub(crate) const POLL: Duration = Duration::from_millis(200);
 
 /// [`field@Options::max_offline`] of a device with two slots, when not given.
 const OFFLINE_MAX: Duration = Duration::from_secs(10 * 60);
